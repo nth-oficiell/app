@@ -12,11 +12,66 @@ const mineflayer = require('mineflayer')
 const MAX_ENTRIES = 400
 const CONTROL_KEYS = ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']
 
+function stripColors(text) {
+  return String(text).replace(/\u00a7./g, '')
+}
+
+/**
+ * mineflayer / minecraft-protocol renvoient parfois une raison de kick sous forme
+ * de JSON brut, d'objet { text, extra } ou de ChatMessage. On aplatit tout ça
+ * en texte lisible (sinon on obtient « [object Object] »).
+ */
+function flattenChat(node, depth = 0) {
+  if (node == null || depth > 16) return ''
+  if (typeof node === 'string') {
+    const s = node.trim()
+    if (s.startsWith('{') || s.startsWith('[') || s.startsWith('"')) {
+      try {
+        return flattenChat(JSON.parse(s), depth + 1)
+      } catch (_) {
+        return node
+      }
+    }
+    return node
+  }
+  if (typeof node === 'number' || typeof node === 'boolean') return String(node)
+  if (Array.isArray(node)) return node.map((n) => flattenChat(n, depth + 1)).join('')
+  if (typeof node === 'object') {
+    const parts = []
+    if (node.text != null) parts.push(flattenChat(node.text, depth + 1))
+    const extra = Array.isArray(node.extra) ? node.extra : node.extra ? [node.extra] : []
+    for (const child of extra) parts.push(flattenChat(child, depth + 1))
+    if (node.translate) {
+      const args = Array.isArray(node.with) ? node.with.map((n) => flattenChat(n, depth + 1)).join(' ') : ''
+      parts.push(args || String(node.translate))
+    }
+    return parts.join('')
+  }
+  return ''
+}
+
 function textOf(value) {
   if (value == null) return ''
-  if (typeof value === 'string') return value
-  if (typeof value.toString === 'function') return value.toString()
-  return String(value)
+  if (typeof value === 'string') return stripColors(flattenChat(value))
+
+  // ChatMessage (prismarine-chat) : toString() donne déjà le texte propre.
+  if (typeof value === 'object' && typeof value.toString === 'function') {
+    try {
+      const s = String(value)
+      if (s && s !== '[object Object]') return stripColors(s)
+    } catch (_) {
+      /* on continue avec l'aplatissement */
+    }
+  }
+
+  const flat = flattenChat(value)
+  if (flat) return stripColors(flat)
+
+  try {
+    return JSON.stringify(value)
+  } catch (_) {
+    return String(value)
+  }
 }
 
 function round(n, d = 1) {
@@ -58,7 +113,7 @@ class BotController extends EventEmitter {
     this.bot = null
     this.entries = []
     this.entryId = 0
-    this.options = { host: 'elysiasmp.com', port: 25565, username: 'NTH_OFF2', version: '' }
+    this.options = { host: 'elysiasmp.com', port: 25565, username: 'NTH_OFF2', version: '1.21.11', brand: 'fabric' }
   }
 
   get status() {
@@ -90,7 +145,9 @@ class BotController extends EventEmitter {
     const port = Number(params.port) || 25565
     const username = (String(params.username || this.options.username || 'NTH_OFF2').trim() || 'NTH_OFF2').slice(0, 16)
     const version = params.version ? String(params.version) : ''
-    this.options = { host, port, username, version }
+    // Marque envoyée au serveur dans minecraft:brand. Les clients Fabric annoncent « fabric ».
+    const brand = (String(params.brand || this.options.brand || 'fabric').trim() || 'fabric').slice(0, 32)
+    this.options = { host, port, username, version, brand }
 
     let bot
     try {
@@ -100,6 +157,7 @@ class BotController extends EventEmitter {
         username,
         auth: 'offline', // <- mode crack : pas de session Mojang
         version: version || false, // false = détection auto via ping
+        brand, // imite un client Fabric plutôt que la marque par défaut « vanilla »
         hideErrors: true,
         checkTimeoutInterval: 90000,
         viewDistance: 'normal',
@@ -115,7 +173,7 @@ class BotController extends EventEmitter {
     this.emit('status', 'connecting')
     this.pushLog(
       'info',
-      `Connexion à ${host}:${port} · pseudo « ${username} » · crack (offline)${version ? ` · MC ${version}` : ' · version auto'}`
+      `Connexion à ${host}:${port} · pseudo « ${username} » · crack (offline)${version ? ` · MC ${version}` : ' · version auto'} · marque « ${brand} »`
     )
     this.emit('state')
 
@@ -136,9 +194,16 @@ class BotController extends EventEmitter {
       this.emit('state')
     })
 
+    let gameLogged = null
     bot.on('game', () => {
       if (!alive()) return
-      this.pushLog('system', `Serveur en version ${bot.version} · mode de jeu ${bot.game && bot.game.gameMode ? bot.game.gameMode : '?'}`)
+      const mode = bot.game && bot.game.gameMode ? bot.game.gameMode : '?'
+      const key = `${bot.version}|${mode}`
+      // L'évènement « game » peut se déclencher plusieurs fois : on ne loggue qu'une fois.
+      if (gameLogged !== key) {
+        gameLogged = key
+        this.pushLog('system', `Serveur en version ${bot.version} · mode de jeu ${mode}`)
+      }
       this.emit('state')
     })
 
@@ -188,7 +253,8 @@ class BotController extends EventEmitter {
 
     bot.on('kicked', (reason) => {
       if (!alive()) return
-      this.pushLog('error', `Expulsé par le serveur : ${textOf(reason) || 'raison inconnue'}`)
+      const text = textOf(reason).trim()
+      this.pushLog('error', `Expulsé par le serveur : ${text || 'raison inconnue'}`)
     })
 
     bot.on('end', (reason) => {

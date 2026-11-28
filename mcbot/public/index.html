@@ -39,6 +39,9 @@
           <label>Version
             <select id="input-version">
               <option value="">Auto (détection)</option>
+              <option value="1.21.11" selected>1.21.11</option>
+              <option value="26.1">26.1</option>
+              <option value="1.21.9">1.21.9</option>
               <option value="1.21.4">1.21.4</option>
               <option value="1.21.1">1.21.1</option>
               <option value="1.20.6">1.20.6</option>
@@ -54,6 +57,14 @@
         </div>
         <label>Pseudo (crack)
           <input id="input-username" type="text" value="NTH_OFF2" maxlength="16" autocomplete="off" spellcheck="false" />
+        </label>
+        <label>Marque du client (brand)
+          <select id="input-brand">
+            <option value="fabric" selected>fabric (Fabric moddé)</option>
+            <option value="vanilla">vanilla</option>
+            <option value="forge">forge</option>
+            <option value="lunarclient:v2.16.3">lunarclient</option>
+          </select>
         </label>
         <div class="btn-row">
           <button type="submit" class="btn primary" id="btn-connect">Connecter</button>

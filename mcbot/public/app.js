@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id)
 
 let state = null
-let options = { host: 'elysiasmp.com', port: 25565, username: 'NTH_OFF2', version: '' }
+let options = { host: 'elysiasmp.com', port: 25565, username: 'NTH_OFF2', version: '1.21.11', brand: 'fabric' }
 let selected = null // { source: 'window' | 'inventory', slot, item }
 let logs = []
 let socket = null
@@ -144,6 +144,7 @@ function fillForm() {
   $('input-port').value = options.port || 25565
   $('input-username').value = options.username || 'NTH_OFF2'
   $('input-version').value = options.version || ''
+  $('input-brand').value = options.brand || 'fabric'
 }
 
 $('connect-form').addEventListener('submit', (event) => {
@@ -155,6 +156,7 @@ $('connect-form').addEventListener('submit', (event) => {
       port: Number($('input-port').value) || 25565,
       username: $('input-username').value.trim(),
       version: $('input-version').value,
+      brand: $('input-brand').value,
     },
   })
 })
