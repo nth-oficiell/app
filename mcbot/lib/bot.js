@@ -1,0 +1,414 @@
+'use strict'
+
+/**
+ * BotController — encapsule une instance mineflayer en mode « crack » (auth: offline)
+ * et expose une API simple au panel web : connexion, chat, clics de slots,
+ * inventaire, fenêtres (menus), déplacements, équipement…
+ */
+
+const { EventEmitter } = require('events')
+const mineflayer = require('mineflayer')
+
+const MAX_ENTRIES = 400
+const CONTROL_KEYS = ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']
+
+function textOf(value) {
+  if (value == null) return ''
+  if (typeof value === 'string') return value
+  if (typeof value.toString === 'function') return value.toString()
+  return String(value)
+}
+
+function round(n, d = 1) {
+  const f = 10 ** d
+  return Math.round(n * f) / f
+}
+
+/** Représentation sérialisable d'un item (ou null). */
+function itemView(item) {
+  if (!item) return null
+  return {
+    name: item.name,
+    displayName: item.displayName || item.name,
+    count: item.count,
+    stackSize: item.stackSize || 64,
+    slot: item.slot,
+  }
+}
+
+function equipDestination(name) {
+  if (!name) return 'hand'
+  if (name.includes('helmet') || name.endsWith('_head') || name.endsWith('_skull')) return 'head'
+  if (name.includes('chestplate') || name === 'elytra') return 'torso'
+  if (name.includes('leggings')) return 'legs'
+  if (name.includes('boots')) return 'feet'
+  if (name === 'shield' || name.includes('totem')) return 'offhand'
+  return 'hand'
+}
+
+function clickLabel(button, mode) {
+  if (mode === 1) return 'Shift-clic'
+  if (mode === 4) return button === 1 ? 'Jeter 1' : 'Jeter le stack'
+  return button === 1 ? 'Clic droit' : 'Clic gauche'
+}
+
+class BotController extends EventEmitter {
+  constructor() {
+    super()
+    this.bot = null
+    this.entries = []
+    this.entryId = 0
+    this.options = { host: 'elysiasmp.com', port: 25565, username: 'NTH_OFF2', version: '' }
+  }
+
+  get status() {
+    if (!this.bot) return 'offline'
+    return this.bot.entity ? 'online' : 'connecting'
+  }
+
+  pushLog(level, message, extra = {}) {
+    const entry = { id: ++this.entryId, t: Date.now(), level, message, ...extra }
+    this.entries.push(entry)
+    if (this.entries.length > MAX_ENTRIES) this.entries.shift()
+    this.emit('log', entry)
+    return entry
+  }
+
+  requireBot() {
+    if (!this.bot) throw new Error('Le bot n’est pas connecté.')
+    return this.bot
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Connexion                                                          */
+  /* ------------------------------------------------------------------ */
+
+  connect(params = {}) {
+    this.disconnect()
+
+    const host = String(params.host || this.options.host || 'elysiasmp.com').trim() || 'elysiasmp.com'
+    const port = Number(params.port) || 25565
+    const username = (String(params.username || this.options.username || 'NTH_OFF2').trim() || 'NTH_OFF2').slice(0, 16)
+    const version = params.version ? String(params.version) : ''
+    this.options = { host, port, username, version }
+
+    let bot
+    try {
+      bot = mineflayer.createBot({
+        host,
+        port,
+        username,
+        auth: 'offline', // <- mode crack : pas de session Mojang
+        version: version || false, // false = détection auto via ping
+        hideErrors: true,
+        checkTimeoutInterval: 90000,
+        viewDistance: 'normal',
+      })
+    } catch (err) {
+      this.pushLog('error', `Connexion impossible : ${err.message}`)
+      this.emit('status', 'offline')
+      this.emit('state')
+      return
+    }
+
+    this.bot = bot
+    this.emit('status', 'connecting')
+    this.pushLog(
+      'info',
+      `Connexion à ${host}:${port} · pseudo « ${username} » · crack (offline)${version ? ` · MC ${version}` : ' · version auto'}`
+    )
+    this.emit('state')
+
+    const alive = () => this.bot === bot
+
+    bot.on('login', () => {
+      if (!alive()) return
+      this.pushLog('success', 'Authentification acceptée, entrée sur le serveur…')
+      this.emit('status', 'online')
+      this.emit('state')
+    })
+
+    bot.on('spawn', () => {
+      if (!alive()) return
+      const p = bot.entity && bot.entity.position
+      const where = p ? ` en ${round(p.x)}, ${round(p.y)}, ${round(p.z)}` : ''
+      this.pushLog('success', `Bot en jeu${where}.`)
+      this.emit('state')
+    })
+
+    bot.on('game', () => {
+      if (!alive()) return
+      this.pushLog('system', `Serveur en version ${bot.version} · mode de jeu ${bot.game && bot.game.gameMode ? bot.game.gameMode : '?'}`)
+      this.emit('state')
+    })
+
+    bot.on('message', (jsonMsg) => {
+      if (!alive()) return
+      const text = textOf(jsonMsg).trim()
+      if (!text) return
+      const chat = /^<([^>\s]{1,20})>\s?([\s\S]*)$/.exec(text)
+      if (chat) this.pushLog('chat', chat[2], { player: chat[1] })
+      else this.pushLog('system', text)
+    })
+
+    bot.on('windowOpen', (win) => {
+      if (!alive()) return
+      this.pushLog('action', `Menu ouvert : ${textOf(win.title) || win.type} (${win.slots.length} slots)`)
+      this.emit('state')
+    })
+
+    bot.on('windowClose', () => {
+      if (!alive()) return
+      this.pushLog('action', 'Menu fermé')
+      this.emit('state')
+    })
+
+    bot.on('death', () => {
+      if (!alive()) return
+      this.pushLog('error', 'Le bot est mort.')
+      this.emit('state')
+    })
+
+    bot.on('playerJoined', (p) => {
+      if (!alive()) return
+      this.pushLog('info', `${p.username} a rejoint le serveur.`)
+      this.emit('state')
+    })
+
+    bot.on('playerLeft', (p) => {
+      if (!alive()) return
+      this.pushLog('info', `${p.username} a quitté le serveur.`)
+      this.emit('state')
+    })
+
+    bot.on('error', (err) => {
+      if (!alive()) return
+      this.pushLog('error', `Erreur : ${err.message}`)
+    })
+
+    bot.on('kicked', (reason) => {
+      if (!alive()) return
+      this.pushLog('error', `Expulsé par le serveur : ${textOf(reason) || 'raison inconnue'}`)
+    })
+
+    bot.on('end', (reason) => {
+      if (!alive()) return
+      this.bot = null
+      this.pushLog('error', `Déconnecté${reason ? ` (${reason})` : ''}.`)
+      this.emit('status', 'offline')
+      this.emit('state')
+    })
+  }
+
+  disconnect() {
+    const bot = this.bot
+    this.bot = null
+    if (bot) {
+      try {
+        bot.quit('Déconnexion demandée depuis le panel')
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    this.emit('status', 'offline')
+    this.emit('state')
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Lecture de l'état                                                  */
+  /* ------------------------------------------------------------------ */
+
+  inventoryView() {
+    const bot = this.bot
+    const inv = bot && bot.inventory
+    if (!inv) return { main: [], armor: [], offhand: null, heldSlot: 0 }
+    const slots = inv.slots || []
+    const main = []
+    for (let i = 9; i < 45; i++) main.push({ slot: i, item: itemView(slots[i]) })
+    return {
+      main, // 0-26 = rangées d'inventaire, 27-35 = barre rapide
+      armor: [5, 6, 7, 8].map((i) => ({ slot: i, item: itemView(slots[i]) })),
+      offhand: { slot: 45, item: itemView(slots[45]) },
+      heldSlot: typeof bot.quickBarSlot === 'number' ? bot.quickBarSlot : 0,
+    }
+  }
+
+  windowView() {
+    const win = this.bot && this.bot.currentWindow
+    if (!win) return null
+    return {
+      id: win.id,
+      type: win.type,
+      title: textOf(win.title),
+      inventoryStart: win.inventoryStart,
+      hotbarStart: win.hotbarStart,
+      slots: win.slots.map((item, i) => ({ slot: i, item: itemView(item) })),
+    }
+  }
+
+  snapshot() {
+    const bot = this.bot
+    if (!bot) {
+      return { status: 'offline', options: this.options, player: null, players: [], inventory: null, window: null }
+    }
+
+    const entity = bot.entity
+    const pos = entity && entity.position
+    const game = bot.game || {}
+
+    return {
+      status: this.status,
+      options: this.options,
+      username: bot.username,
+      version: bot.version,
+      protocol: bot.protocolVersion,
+      ping: bot.player && typeof bot.player.ping === 'number' ? bot.player.ping : null,
+      health: typeof bot.health === 'number' ? round(bot.health) : null,
+      maxHealth: 20,
+      food: typeof bot.food === 'number' ? round(bot.food) : null,
+      experience: bot.experience ? { level: bot.experience.level, points: bot.experience.points } : null,
+      gameMode: game.gameMode || null,
+      dimension: game.dimension || null,
+      position: pos ? { x: round(pos.x), y: round(pos.y), z: round(pos.z) } : null,
+      yaw: entity ? round(entity.yaw, 3) : 0,
+      pitch: entity ? round(entity.pitch, 3) : 0,
+      onGround: entity ? Boolean(entity.onGround) : false,
+      heldSlot: typeof bot.quickBarSlot === 'number' ? bot.quickBarSlot : 0,
+      entities: Object.keys(bot.entities || {}).length,
+      players: Object.values(bot.players || {})
+        .filter((p) => p && p.username)
+        .map((p) => ({ username: p.username, ping: typeof p.ping === 'number' ? p.ping : null }))
+        .sort((a, b) => a.username.localeCompare(b.username)),
+      inventory: this.inventoryView(),
+      window: this.windowView(),
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Actions                                                            */
+  /* ------------------------------------------------------------------ */
+
+  chat(text) {
+    const value = String(text == null ? '' : text).trim()
+    if (!value) return
+    const bot = this.requireBot()
+    bot.chat(value)
+    if (value.startsWith('/')) this.pushLog('out', `Commande envoyée : ${value}`)
+    else this.pushLog('out', `Message envoyé : ${value}`)
+  }
+
+  /** Clic sur un slot : button 0=gauche 1=droit, mode 0=normal 1=shift 4=jeter */
+  click(slot, button = 0, mode = 0) {
+    const bot = this.requireBot()
+    const win = bot.currentWindow
+    const size = win ? win.slots.length : 45
+    const index = Number(slot)
+    if (!Number.isInteger(index) || index < 0 || index >= size) {
+      throw new Error(`Slot invalide (${slot}).`)
+    }
+    const btn = Number(button) === 1 ? 1 : 0
+    const clickMode = [0, 1, 4].includes(Number(mode)) ? Number(mode) : 0
+    bot.clickWindow(index, btn, clickMode).catch((err) => {
+      this.pushLog('error', `Clic refusé sur le slot ${index} : ${err.message}`)
+    })
+    this.pushLog('action', `${clickLabel(btn, clickMode)} sur le slot ${index}`)
+    setTimeout(() => this.emit('state'), 120)
+  }
+
+  /** Jette l'item d'un slot (un seul ou tout le stack). */
+  drop(slot, all = false) {
+    const bot = this.requireBot()
+    const index = Number(slot)
+    if (!Number.isInteger(index) || index < 0 || index > 45) throw new Error(`Slot invalide (${slot}).`)
+    const win = bot.currentWindow
+
+    if (win) {
+      if (index >= win.slots.length) throw new Error('Ce slot n’existe pas dans ce menu.')
+      const item = win.slots[index]
+      if (!item) throw new Error('Ce slot est vide.')
+      bot.clickWindow(index, all ? 0 : 1, 4).catch((err) => {
+        this.pushLog('error', `Action refusée : ${err.message}`)
+      })
+      this.pushLog('action', `Jette ${all ? 'tout le stack de ' : '1 × '}${item.displayName || item.name}`)
+    } else {
+      const item = bot.inventory.slots[index]
+      if (!item) throw new Error('Ce slot est vide.')
+      bot.toss(item.type, null, all ? item.count : 1).catch((err) => {
+        this.pushLog('error', `Action refusée : ${err.message}`)
+      })
+      this.pushLog('action', `Jette ${all ? `tout (${item.count})` : '1 ×'} ${item.displayName || item.name}`)
+    }
+    setTimeout(() => this.emit('state'), 180)
+  }
+
+  /** Équipe l'item d'un slot d'inventaire (ou le met en main). */
+  equip(slot) {
+    const bot = this.requireBot()
+    const index = Number(slot)
+    const item = bot.inventory.slots[index]
+    if (!item) throw new Error('Ce slot est vide.')
+    const destination = equipDestination(item.name)
+    bot.equip(item.type, destination).then(
+      () => this.pushLog('action', `${item.displayName || item.name} équipé (${destination}).`),
+      (err) => this.pushLog('error', `Équipement impossible : ${err.message}`)
+    )
+    setTimeout(() => this.emit('state'), 250)
+  }
+
+  /** Utilise l'item en main (clic droit). */
+  useItem(offhand = false) {
+    const bot = this.requireBot()
+    bot.activateItem(Boolean(offhand))
+    this.pushLog('action', `Utilisation de l’item en ${offhand ? 'main gauche' : 'main'}.`)
+  }
+
+  closeWindow() {
+    const bot = this.requireBot()
+    if (!bot.currentWindow) return
+    bot.closeWindow(bot.currentWindow)
+    this.pushLog('action', 'Fermeture du menu.')
+    setTimeout(() => this.emit('state'), 150)
+  }
+
+  control(direction, state) {
+    const bot = this.requireBot()
+    if (!CONTROL_KEYS.includes(direction)) throw new Error(`Contrôle inconnu : ${direction}`)
+    bot.setControlState(direction, Boolean(state))
+  }
+
+  look(yaw, pitch) {
+    const bot = this.requireBot()
+    bot.look(Number(yaw) || 0, Number(pitch) || 0, true)
+  }
+
+  lookAtPlayer(username) {
+    const bot = this.requireBot()
+    const target = (bot.players || {})[username]
+    if (!target || !target.entity) throw new Error(`Impossible de voir ${username} pour l’instant.`)
+    const height = target.entity.height || 1.8
+    bot.lookAt(target.entity.position.offset(0, height * 0.85, 0))
+    this.pushLog('action', `Regarde ${username}.`)
+  }
+
+  hotbar(index) {
+    const bot = this.requireBot()
+    const i = Number(index)
+    if (!Number.isInteger(i) || i < 0 || i > 8) throw new Error('Slot de barre rapide invalide.')
+    bot.setQuickBarSlot(i)
+    this.pushLog('action', `Slot rapide ${i + 1} sélectionné.`)
+    setTimeout(() => this.emit('state'), 80)
+  }
+
+  stopControls() {
+    const bot = this.requireBot()
+    bot.clearControlStates()
+    this.pushLog('action', 'Tous les contrôles relâchés.')
+  }
+
+  /** Clic sur un slot « à la souris » : position dans le slot (0-1) → mode mineflayer. */
+  clickAt(slot, button = 0, mode = 0) {
+    this.click(slot, button, mode)
+  }
+}
+
+module.exports = { BotController, CONTROL_KEYS }

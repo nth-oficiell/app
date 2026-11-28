@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>NTH Panel · Bot Minecraft</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">⛏</span>
+    <div class="brand-txt">
+      <h1>NTH Panel</h1>
+      <p>Contrôle du bot Minecraft · elysiasmp.com</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <span class="link-state" id="link-state" title="Connexion au panel">panel</span>
+    <div class="status-pill" id="status-pill" data-status="offline">
+      <span class="dot"></span><span id="status-text">Hors ligne</span>
+    </div>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ------------------------------ COLONNE GAUCHE ------------------------------ -->
+  <aside class="col col-left">
+    <section class="card">
+      <h2 class="card-title">Connexion</h2>
+      <form id="connect-form" class="form">
+        <label>Serveur
+          <input id="input-host" type="text" value="elysiasmp.com" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="row-2">
+          <label>Port
+            <input id="input-port" type="number" value="25565" min="1" max="65535" />
+          </label>
+          <label>Version
+            <select id="input-version">
+              <option value="">Auto (détection)</option>
+              <option value="1.21.4">1.21.4</option>
+              <option value="1.21.1">1.21.1</option>
+              <option value="1.20.6">1.20.6</option>
+              <option value="1.20.4">1.20.4</option>
+              <option value="1.20.1">1.20.1</option>
+              <option value="1.19.4">1.19.4</option>
+              <option value="1.18.2">1.18.2</option>
+              <option value="1.16.5">1.16.5</option>
+              <option value="1.12.2">1.12.2</option>
+              <option value="1.8.9">1.8.9</option>
+            </select>
+          </label>
+        </div>
+        <label>Pseudo (crack)
+          <input id="input-username" type="text" value="NTH_OFF2" maxlength="16" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="btn-row">
+          <button type="submit" class="btn primary" id="btn-connect">Connecter</button>
+          <button type="button" class="btn ghost" id="btn-disconnect">Déconnecter</button>
+        </div>
+        <button type="button" class="btn subtle" id="btn-ping">Tester le serveur (ping)</button>
+        <div class="ping-result" id="ping-result" hidden></div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">Statut du bot</h2>
+      <div class="stats">
+        <div class="stat wide">
+          <span class="stat-label">Santé</span>
+          <div class="bar"><i id="bar-health" class="fill health" style="width:0%"></i><b id="txt-health">—</b></div>
+        </div>
+        <div class="stat wide">
+          <span class="stat-label">Faim</span>
+          <div class="bar"><i id="bar-food" class="fill food" style="width:0%"></i><b id="txt-food">—</b></div>
+        </div>
+        <div class="stat"><span class="stat-label">Version</span><span class="stat-value" id="stat-version">—</span></div>
+        <div class="stat"><span class="stat-label">Ping</span><span class="stat-value" id="stat-ping">—</span></div>
+        <div class="stat"><span class="stat-label">Position</span><span class="stat-value mono" id="stat-pos">—</span></div>
+        <div class="stat"><span class="stat-label">Dimension</span><span class="stat-value" id="stat-dim">—</span></div>
+        <div class="stat"><span class="stat-label">Mode</span><span class="stat-value" id="stat-mode">—</span></div>
+        <div class="stat"><span class="stat-label">Entités</span><span class="stat-value" id="stat-entities">—</span></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">Joueurs <span class="count-chip" id="players-count">0</span></h2>
+      <ul class="player-list" id="players-list">
+        <li class="empty-line">Aucun joueur.</li>
+      </ul>
+    </section>
+  </aside>
+
+  <!-- ------------------------------ COLONNE CENTRE ------------------------------ -->
+  <section class="col col-mid">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title" id="window-title">Aucun menu ouvert</h2>
+          <p class="card-sub" id="window-sub">Ouvre un coffre, un shop ou un menu en jeu pour l’afficher ici.</p>
+        </div>
+        <button type="button" class="btn small ghost" id="btn-close-window" hidden>Fermer le menu</button>
+      </div>
+      <div class="window-zone" id="window-slots">
+        <div class="placeholder">
+          <span class="ph-icon">🪟</span>
+          <p>Les menus du serveur apparaîtront ici.<br />Clique sur un slot pour interagir.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Inventaire</h2>
+          <p class="card-sub" id="inv-sub">36 slots · barre rapide en bas</p>
+        </div>
+        <div class="armor-row" id="armor-row"></div>
+      </div>
+      <div class="inv-zone" id="inv-slots">
+        <div class="placeholder small"><p>Connecte le bot pour voir son inventaire.</p></div>
+      </div>
+    </section>
+
+    <section class="card selection-card" id="selection-card" hidden>
+      <div class="sel-main">
+        <span class="sel-glyph" id="sel-glyph">📦</span>
+        <div>
+          <h3 id="sel-name">—</h3>
+          <p id="sel-meta" class="mono">—</p>
+        </div>
+      </div>
+      <div class="sel-actions" id="sel-actions"></div>
+    </section>
+  </section>
+
+  <!-- ------------------------------ COLONNE DROITE ------------------------------ -->
+  <aside class="col col-right">
+    <section class="card">
+      <h2 class="card-title">Déplacements</h2>
+      <div class="pad">
+        <button class="pad-btn" data-dir="forward" title="Avancer (Z)">W</button>
+        <button class="pad-btn" data-dir="left" title="Gauche (Q)">A</button>
+        <button class="pad-btn" data-dir="back" title="Reculer (S)">S</button>
+        <button class="pad-btn" data-dir="right" title="Droite (D)">D</button>
+        <button class="pad-btn" data-dir="jump" title="Sauter (espace)">⤒</button>
+        <button class="pad-btn" data-dir="sneak" title="S’accroupir">⇩</button>
+        <button class="pad-btn" data-dir="sprint" id="btn-sprint" title="Sprinter">»</button>
+        <button class="pad-btn stop" id="btn-stop" title="Tout arrêter">■</button>
+      </div>
+      <p class="hint">Maintenir un bouton pour bouger. <b>■</b> relâche tout.</p>
+      <div class="hotbar" id="hotbar"></div>
+    </section>
+
+    <section class="card console-card">
+      <div class="card-head">
+        <h2 class="card-title">Console &amp; chat</h2>
+        <button type="button" class="btn small ghost" id="btn-clear-log">Effacer</button>
+      </div>
+      <div class="log" id="log"></div>
+      <div class="chips">
+        <button class="chip" data-cmd="/help">/help</button>
+        <button class="chip" data-cmd="/list">/list</button>
+        <button class="chip" data-cmd="/spawn">/spawn</button>
+        <button class="chip" data-cmd="/tpa ">/tpa</button>
+      </div>
+      <form class="chat-form" id="chat-form">
+        <span class="prompt">&gt;</span>
+        <input id="chat-input" type="text" placeholder="Message ou /commande…" autocomplete="off" maxlength="255" />
+        <button type="submit" class="btn primary small">Envoyer</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2 class="card-title">Commandes</h2>
+      <p class="card-sub">Commandes courantes des serveurs SMP — un clic les prépare dans le chat. Tape <b>/help</b> en jeu pour la liste exacte d’ElysiaSMP (elle dépend des plugins).</p>
+      <div class="cmd-groups" id="cmd-groups"></div>
+    </section>
+  </aside>
+</main>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
