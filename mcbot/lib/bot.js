@@ -17,6 +17,30 @@ function stripColors(text) {
 }
 
 /**
+ * Certains serveurs (Sonar, Velocity…) renvoient la raison du kick en NBT brut
+ * ({ type: 'compound', value: {...} }). On simplifie le NBT en objet JS.
+ */
+function simplifyNbt(node, depth = 0) {
+  if (node == null || depth > 16) return node
+  if (typeof node !== 'object' || !node.type || !('value' in node)) return node
+  const { type, value } = node
+  if (type === 'compound') {
+    const inner = value && value.value && !Array.isArray(value.value) ? value.value : value
+    const out = {}
+    for (const [k, v] of Object.entries(inner || {})) out[k] = simplifyNbt(v, depth + 1)
+    return out
+  }
+  if (type === 'list') {
+    const items = Array.isArray(value) ? value : value && Array.isArray(value.value) ? value.value : []
+    return items.map((v) => simplifyNbt(v, depth + 1))
+  }
+  if (type === 'string' || type === 'byte' || type === 'short' || type === 'int' || type === 'long' || type === 'float' || type === 'double') {
+    return value
+  }
+  return simplifyNbt(value, depth + 1)
+}
+
+/**
  * mineflayer / minecraft-protocol renvoient parfois une raison de kick sous forme
  * de JSON brut, d'objet { text, extra } ou de ChatMessage. On aplatit tout ça
  * en texte lisible (sinon on obtient « [object Object] »).
@@ -37,6 +61,7 @@ function flattenChat(node, depth = 0) {
   if (typeof node === 'number' || typeof node === 'boolean') return String(node)
   if (Array.isArray(node)) return node.map((n) => flattenChat(n, depth + 1)).join('')
   if (typeof node === 'object') {
+    if (node.type && 'value' in node) return flattenChat(simplifyNbt(node), depth + 1)
     const parts = []
     if (node.text != null) parts.push(flattenChat(node.text, depth + 1))
     const extra = Array.isArray(node.extra) ? node.extra : node.extra ? [node.extra] : []
@@ -64,7 +89,7 @@ function textOf(value) {
     }
   }
 
-  const flat = flattenChat(value)
+  const flat = flattenChat(typeof value === 'object' && value.type ? simplifyNbt(value) : value)
   if (flat) return stripColors(flat)
 
   try {
@@ -113,6 +138,7 @@ class BotController extends EventEmitter {
     this.bot = null
     this.entries = []
     this.entryId = 0
+    this._tickTimer = null
     this.options = { host: 'elysiasmp.com', port: 25565, username: 'NTH_OFF2', version: '1.21.11', brand: 'fabric' }
   }
 
@@ -182,6 +208,7 @@ class BotController extends EventEmitter {
     bot.on('login', () => {
       if (!alive()) return
       this.pushLog('success', 'Authentification acceptée, entrée sur le serveur…')
+      this._startClientTicks(bot)
       this.emit('status', 'online')
       this.emit('state')
     })
@@ -259,6 +286,7 @@ class BotController extends EventEmitter {
 
     bot.on('end', (reason) => {
       if (!alive()) return
+      this._stopClientTicks()
       this.bot = null
       this.pushLog('error', `Déconnecté${reason ? ` (${reason})` : ''}.`)
       this.emit('status', 'offline')
@@ -266,7 +294,89 @@ class BotController extends EventEmitter {
     })
   }
 
+  /**
+   * Fidélité protocolaire : depuis 1.21.2 un vrai client envoie « tick_end »
+   * à chaque tick (50 ms), « player_input » quand ses touches changent et
+   * acquitte les lots de chunks. Sans ça, un anti-bot comme Sonar voit un
+   * client non vanilla et coupe la connexion.
+   */
+  _startClientTicks(bot) {
+    this._stopClientTicks()
+    const client = bot._client
+    if (!client) return
+    let tickOk = true
+    let inputOk = true
+    let lastInputs = null
+
+    // Le paquet « player_input » attend un objet de booléens (bitflags protodef).
+    const readInputs = () => {
+      const state = (key) => {
+        try {
+          return Boolean(bot.getControlState(key))
+        } catch (_) {
+          return false
+        }
+      }
+      return {
+        forward: state('forward'),
+        backward: state('back'),
+        left: state('left'),
+        right: state('right'),
+        jump: state('jump'),
+        shift: state('sneak'),
+        sprint: state('sprint'),
+      }
+    }
+
+    this._tickTimer = setInterval(() => {
+      if (this.bot !== bot || client.state !== 'play') return
+      if (tickOk) {
+        try {
+          client.write('tick_end', {})
+        } catch (_) {
+          tickOk = false
+        }
+      }
+      if (inputOk) {
+        const inputs = readInputs()
+        const key = Object.entries(inputs).filter(([, v]) => v).map(([k]) => k).join('+')
+        if (key !== lastInputs) {
+          try {
+            client.write('player_input', { inputs })
+            lastInputs = key
+          } catch (_) {
+            inputOk = false
+          }
+        }
+      }
+    }, 50)
+
+    client.on('chunk_batch_finished', (packet) => {
+      try {
+        client.write('chunk_batch_received', { chunksPerTick: (packet && packet.batchSize) || 1 })
+      } catch (_) {
+        /* version sans lots de chunks */
+      }
+    })
+
+    // SONAR_TRACE=1 : journalise chaque paquet reçu (utile pour déboguer une vérif anti-bot).
+    if (process.env.SONAR_TRACE === '1') {
+      client.on('packet', (data, meta) => {
+        if (!meta || !meta.name) return
+        this.pushLog('system', `↓ ${meta.state || ''} ${meta.name}`)
+      })
+    }
+  }
+
+  _stopClientTicks() {
+    if (this._tickTimer) {
+      clearInterval(this._tickTimer)
+      this._tickTimer = null
+    }
+  }
+
   disconnect() {
+    this._stopClientTicks()
     const bot = this.bot
     this.bot = null
     if (bot) {
