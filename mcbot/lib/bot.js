@@ -199,6 +199,7 @@ class BotController extends EventEmitter {
     // Marque envoyée au serveur dans minecraft:brand. Les clients Fabric annoncent « fabric ».
     const brand = (String(params.brand || this.options.brand || 'fabric').trim() || 'fabric').slice(0, 32)
     this.options = { host, port, username, version, brand }
+    this._viaTunnel = false
 
     // Si un relais est configuré (MC_RELAY_URL), on passe par un pont local :
     // le handshake garde le vrai nom d'hôte via fakeHost.
@@ -211,6 +212,7 @@ class BotController extends EventEmitter {
         connectHost = '127.0.0.1'
         connectPort = localPort
         viaTunnel = true
+        this._viaTunnel = true
       }
     } catch (err) {
       this.pushLog('error', `Tunnel indisponible : ${err.message}`)
@@ -357,18 +359,26 @@ class BotController extends EventEmitter {
           }, delay)
         }
       } else if (/vpn|proxy|anonymiseur|pays\s*:/i.test(text)) {
-        // Jarvis bloque l'IP de sortie du relais (datacenter). Chaque nouvelle
-        // connexion du Worker sort par une IP différente : on retente jusqu'à
-        // tomber sur une IP non signalée.
+        const country = (/pays\s*:\s*([^\s·]+)/i.exec(text) || [])[1] || '?'
+        const appeal = (/jarvisguard\.com\/a\/[A-Za-z0-9]+/i.exec(text) || [])[0]
+        // Via le relais, chaque connexion du Worker sort par une IP différente :
+        // on retente. En local l'IP ne change pas : insister ne sert à rien (et
+        // peut faire blacklister le pseudo), donc on s'arrête et on donne le
+        // lien d'appel Jarvis.
+        const max = this._viaTunnel ? 12 : 3
         this._ipRetries = (this._ipRetries || 0) + 1
-        if (this._ipRetries <= 12) {
+        if (this._ipRetries <= max) {
           const options = { ...this.options }
-          this.pushLog('info', `IP du relais bloquée par Jarvis (VPN/Proxy) — nouvelle route dans 4 s (essai ${this._ipRetries}/12)…`)
+          this.pushLog('info', `Jarvis bloque ${this._viaTunnel ? "l'IP du relais" : 'ton IP'} (pays : ${country}) — nouvelle tentative dans 4 s (${this._ipRetries}/${max})…`)
           setTimeout(() => {
             if (this.bot === null) this.connect(options)
           }, 4000)
-        } else {
+        } else if (this._viaTunnel) {
           this.pushLog('error', 'Jarvis bloque toutes les IP du relais — lance le bot sans tunnel depuis une connexion résidentielle.')
+        } else if (appeal) {
+          this.pushLog('error', `Jarvis bloque ton IP (pays : ${country}). Fais l'appel ici : https://${appeal} — ou désactive ton VPN, puis reconnecte.`)
+        } else {
+          this.pushLog('error', `Jarvis bloque ton IP (pays : ${country}). Désactive ton VPN puis reconnecte.`)
         }
       } else if (/interdit d.entrer|too fast|patienter/i.test(text)) {
         this._sonarRetries = (this._sonarRetries || 0) + 1
