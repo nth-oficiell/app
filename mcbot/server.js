@@ -7,7 +7,8 @@ const { WebSocketServer } = require('ws')
 const mc = require('minecraft-protocol')
 const { BotController } = require('./lib/bot')
 
-const PORT = Number(process.env.PORT) || 3000
+// PORT pour un lancement local, SERVER_PORT pour les hébergeurs type Pterodactyl (KataBump).
+const PORT = Number(process.env.PORT) || Number(process.env.SERVER_PORT) || 3000
 
 const app = express()
 app.use(express.json({ limit: '32kb' }))
