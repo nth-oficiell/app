@@ -13,23 +13,238 @@
  *     après au moins `max-movement-ticks` (8 par défaut) paquets de chute ;
  *  5. ensuite : transaction (ping), held_item_slot, swing arm, puis le bateau.
  *
- * Les identifiants de blocs sont ceux de BlockType.java (Sonar 2.x) pour 26.x.
+ * Les identifiants de blocs sont ceux de BlockType.java (Sonar 2.x) : ils
+ * changent à chaque version du protocole, il faut donc les résoudre d'après
+ * la version réellement négociée (1.21.11 = 774, 26.1 = 775, …).
  */
 
-// BlockType.java -> hauteur de collision, pour les protocoles 26.1/26.2.
-const BLOCK_HEIGHTS = {
-  9451: 0.75, // enchantment_table
-  12582: 0.1875, // trapdoor
-  9473: 0.8125, // end_portal_frame
-  11295: 0.375, // daylight_sensor
-  9984: 1.5, // cobblestone_wall
-  13399: 0.5, // stone_slab
-  12896: 0.0625, // white_carpet
+// BlockType.java -> identifiants d'état de bloc, `max` = dernier protocole qui
+// utilise cet identifiant. L'ordre suit les `lessThanOrEquals` du code Java.
+const BLOCK_TYPES = [
+  {
+    name: 'enchantment_table',
+    height: 0.75,
+    ids: [
+      [340, 116],
+      [401, 4612],
+      [404, 4613],
+      [578, 5116],
+      [736, 5132],
+      [754, 5136],
+      [758, 5333],
+      [760, 5719],
+      [761, 7159],
+      [762, 7385],
+      [767, 7389],
+      [768, 7619],
+      [769, 8163],
+      [772, 8173],
+      [774, 9250],
+      [776, 9451],
+      [Infinity, 11185],
+    ],
+  },
+  {
+    name: 'trapdoor',
+    height: 0.1875,
+    ids: [
+      [5, 96],
+      [340, 167],
+      [401, 6509],
+      [404, 6510],
+      [578, 7016],
+      [736, 7552],
+      [754, 7556],
+      [758, 7802],
+      [760, 8293],
+      [761, 9937],
+      [762, 10269],
+      [763, 10273],
+      [767, 10414],
+      [768, 10749],
+      [769, 11293],
+      [772, 11303],
+      [774, 12380],
+      [776, 12582],
+      [Infinity, 14429],
+    ],
+  },
+  {
+    name: 'end_portal_frame',
+    height: 0.8125,
+    ids: [
+      [340, 120],
+      [401, 4633],
+      [404, 4634],
+      [578, 5137],
+      [736, 5153],
+      [754, 5157],
+      [758, 5358],
+      [760, 5744],
+      [761, 7184],
+      [762, 7410],
+      [767, 7414],
+      [768, 7644],
+      [769, 8185],
+      [772, 8195],
+      [774, 9272],
+      [776, 9473],
+      [Infinity, 11207],
+    ],
+  },
+  {
+    name: 'daylight_sensor',
+    height: 0.375,
+    ids: [
+      [340, 151],
+      [401, 5651],
+      [404, 5652],
+      [578, 6158],
+      [736, 6694],
+      [754, 6698],
+      [758, 6916],
+      [760, 7327],
+      [761, 8811],
+      [762, 9063],
+      [763, 9067],
+      [767, 9207],
+      [768, 9462],
+      [769, 10006],
+      [772, 10016],
+      [774, 11093],
+      [776, 11295],
+      [Infinity, 13062],
+    ],
+  },
+  {
+    name: 'cobblestone_wall',
+    height: 1.5,
+    ids: [
+      [340, 139],
+      [401, 5196],
+      [404, 5197],
+      [578, 5700],
+      [736, 5660],
+      [754, 5664],
+      [758, 5866],
+      [760, 6252],
+      [761, 7692],
+      [762, 7918],
+      [767, 7922],
+      [768, 8152],
+      [769, 8696],
+      [772, 8706],
+      [774, 9783],
+      [776, 9984],
+      [Infinity, 11726],
+    ],
+  },
+  {
+    name: 'stone_slab',
+    height: 0.5,
+    ids: [
+      [340, 44],
+      [401, 7296],
+      [404, 7297],
+      [578, 7809],
+      [736, 8345],
+      [754, 8349],
+      [758, 8595],
+      [760, 9092],
+      [761, 10748],
+      [762, 11086],
+      [763, 11090],
+      [767, 11231],
+      [768, 11566],
+      [769, 12110],
+      [772, 12120],
+      [774, 13197],
+      [776, 13399],
+      [Infinity, 15252],
+    ],
+  },
+  {
+    name: 'white_carpet',
+    height: 0.0625,
+    ids: [
+      [340, 171],
+      [401, 6823],
+      [404, 6824],
+      [578, 7330],
+      [736, 7866],
+      [754, 7870],
+      [758, 8116],
+      [760, 8607],
+      [761, 10251],
+      [762, 10583],
+      [763, 10587],
+      [767, 10728],
+      [768, 11063],
+      [769, 11607],
+      [772, 11617],
+      [774, 12694],
+      [776, 12896],
+      [Infinity, 14743],
+    ],
+  },
+]
+
+/** Hauteurs (id d'état -> collision) pour un numéro de protocole donné. */
+function blockHeightsFor(protocol) {
+  const heights = {}
+  for (const type of BLOCK_TYPES) {
+    const entry = type.ids.find(([max]) => protocol <= max) || type.ids[type.ids.length - 1]
+    heights[entry[1]] = type.name === 'white_carpet' && protocol < 47 ? 0 : type.height
+  }
+  return heights
+}
+
+// Toutes les variantes confondues : secours quand la version n'est pas connue.
+// (Aucun identifiant n'est partagé par deux hauteurs différentes.)
+const BLOCK_HEIGHTS = {}
+for (const type of BLOCK_TYPES) {
+  for (const [, id] of type.ids) BLOCK_HEIGHTS[id] = type.height
+}
+
+// Numéros de protocole des versions que mineflayer sait négocier.
+const VERSION_PROTOCOLS = {
+  '1.20.5': 766,
+  '1.20.6': 766,
+  '1.21': 767,
+  '1.21.1': 767,
+  '1.21.2': 768,
+  '1.21.3': 768,
+  '1.21.4': 769,
+  '1.21.5': 770,
+  '1.21.6': 771,
+  '1.21.7': 772,
+  '1.21.8': 772,
+  '1.21.9': 773,
+  '1.21.10': 773,
+  '1.21.11': 774,
+  '26.1': 775,
+  '26.2': 776,
+  '26.3': 777,
+}
+
+function protocolOf(client, override) {
+  let value = typeof override === 'function' ? override() : override
+  if (typeof value === 'string') value = VERSION_PROTOCOLS[value]
+  if (Number.isInteger(value) && value > 0) return value
+  const version = client && client.version ? String(client.version) : ''
+  if (VERSION_PROTOCOLS[version]) return VERSION_PROTOCOLS[version]
+  try {
+    const data = require('minecraft-data')(version)
+    if (data && data.version && Number.isInteger(data.version.version)) return data.version.version
+  } catch (_) {
+    /* version absente de minecraft-data */
+  }
+  return null
 }
 
 const TICK_MS = 50
 
-function attachSonar(client, { onLog } = {}) {
+function attachSonar(client, { onLog, protocol } = {}) {
   const log = onLog || (() => {})
   const state = {
     active: false,
@@ -51,6 +266,9 @@ function attachSonar(client, { onLog } = {}) {
     vehicleX: 8,
     vehicleY: 0,
     vehicleZ: 8,
+    protocol: null,
+    heights: null,
+    unknownBlockId: null,
   }
 
   // Pendant la vérification, le client doit être le seul à parler : on coupe
@@ -177,6 +395,14 @@ function attachSonar(client, { onLog } = {}) {
     }
   }
 
+  const platformHeights = () => {
+    if (!state.heights) {
+      state.protocol = protocolOf(client, protocol)
+      state.heights = state.protocol ? blockHeightsFor(state.protocol) : BLOCK_HEIGHTS
+    }
+    return state.heights
+  }
+
   const decodePlatform = (data) => {
     const records = data.records || []
     if (!records.length) return
@@ -185,10 +411,19 @@ function attachSonar(client, { onLog } = {}) {
     if (!Number.isFinite(value) || sectionY == null) return
     const stateId = Math.floor(value / 4096)
     const localY = value % 16
-    const height = BLOCK_HEIGHTS[stateId]
-    if (height == null) return
+    const height = platformHeights()[stateId]
+    if (height == null) {
+      // La version négociée n'a pas le même identifiant : on le signale une
+      // fois pour pouvoir corriger la table sans deviner.
+      if (state.unknownBlockId !== stateId) {
+        state.unknownBlockId = stateId
+        log(`sonar: bloc de plateforme inconnu ${stateId} (protocole ${state.protocol || '?'})`)
+      }
+      return
+    }
     state.platformY = sectionY * 16 + localY
     state.blockHeight = height
+    log(`sonar: plateforme Y=${state.platformY} · bloc ${stateId} · hauteur ${height} · protocole ${state.protocol || '?'}`)
   }
 
   const startVehicle = (vehicle) => {
@@ -325,4 +560,4 @@ function attachSonar(client, { onLog } = {}) {
   }
 }
 
-module.exports = { attachSonar, BLOCK_HEIGHTS }
+module.exports = { attachSonar, BLOCK_HEIGHTS, blockHeightsFor, VERSION_PROTOCOLS }

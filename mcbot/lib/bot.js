@@ -242,7 +242,12 @@ class BotController extends EventEmitter {
     // l'envoie qu'une fois en jeu : trop tard, le serveur a déjà expulsé.
     sendConfigurationBrand(bot, brand)
 
-    attachSonar(bot._client, { onLog: (message) => this.pushLog('system', message) })
+    attachSonar(bot._client, {
+      onLog: (message) => this.pushLog('system', message),
+      // La version n'est connue qu'après la détection / le login : on la lit à
+      // la demande pour que la table de blocs de Sonar suive le protocole réel.
+      protocol: () => bot.protocolVersion,
+    })
 
     this.bot = bot
     this.emit('status', 'connecting')
@@ -280,6 +285,10 @@ class BotController extends EventEmitter {
         gameLogged = key
         this.pushLog('system', `Serveur en version ${bot.version} · mode de jeu ${mode}`)
       }
+      // maxPlayers = 1 : serveur de vérification Sonar. Le vrai serveur a une
+      // capacité supérieure : la route IP est donc validée, on remet le
+      // compteur de tentatives à zéro.
+      if (bot.game && bot.game.maxPlayers > 1) this._ipRetries = 0
       this.emit('state')
     })
 
@@ -339,10 +348,27 @@ class BotController extends EventEmitter {
         if (this._sonarRetries <= 3) {
           const options = { ...this.options }
           // Sonar refuse une reconnexion trop rapide (« interdit d'entrer »).
-          this.pushLog('success', 'Vérification Sonar réussie — reconnexion dans 60 s…')
+          // SONAR_RECONNECT_MS permet de raccourcir l'attente quand la route IP
+          // de sortie doit être réutilisée au plus vite.
+          const delay = Number(process.env.SONAR_RECONNECT_MS) || 60000
+          this.pushLog('success', `Vérification Sonar réussie — reconnexion dans ${Math.round(delay / 1000)} s…`)
           setTimeout(() => {
             if (this.bot === null) this.connect(options)
-          }, 60000)
+          }, delay)
+        }
+      } else if (/vpn|proxy|anonymiseur|pays\s*:/i.test(text)) {
+        // Jarvis bloque l'IP de sortie du relais (datacenter). Chaque nouvelle
+        // connexion du Worker sort par une IP différente : on retente jusqu'à
+        // tomber sur une IP non signalée.
+        this._ipRetries = (this._ipRetries || 0) + 1
+        if (this._ipRetries <= 12) {
+          const options = { ...this.options }
+          this.pushLog('info', `IP du relais bloquée par Jarvis (VPN/Proxy) — nouvelle route dans 4 s (essai ${this._ipRetries}/12)…`)
+          setTimeout(() => {
+            if (this.bot === null) this.connect(options)
+          }, 4000)
+        } else {
+          this.pushLog('error', 'Jarvis bloque toutes les IP du relais — lance le bot sans tunnel depuis une connexion résidentielle.')
         }
       } else if (/interdit d.entrer|too fast|patienter/i.test(text)) {
         this._sonarRetries = (this._sonarRetries || 0) + 1
