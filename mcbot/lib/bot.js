@@ -8,6 +8,30 @@
 
 const { EventEmitter } = require('events')
 const mineflayer = require('mineflayer')
+const { ensureBridge } = require('./relay')
+
+/**
+ * Envoie minecraft:brand juste après client_information, pendant la
+ * configuration. C'est ce que fait un vrai client vanilla/Fabric.
+ */
+function sendConfigurationBrand(bot, brand) {
+  const client = bot._client
+  if (!client || typeof client.write !== 'function') return
+  const original = client.write.bind(client)
+  let sent = false
+  client.write = (name, params) => {
+    const result = original(name, params)
+    if (!sent && name === 'settings') {
+      sent = true
+      const bytes = Buffer.from(String(brand || 'vanilla'), 'utf8')
+      original('custom_payload', {
+        channel: 'minecraft:brand',
+        data: Buffer.concat([Buffer.from([bytes.length]), bytes]),
+      })
+    }
+    return result
+  }
+}
 
 const MAX_ENTRIES = 400
 const CONTROL_KEYS = ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']
@@ -164,7 +188,7 @@ class BotController extends EventEmitter {
   /* Connexion                                                          */
   /* ------------------------------------------------------------------ */
 
-  connect(params = {}) {
+  async connect(params = {}) {
     this.disconnect()
 
     const host = String(params.host || this.options.host || 'elysiasmp.com').trim() || 'elysiasmp.com'
@@ -175,11 +199,28 @@ class BotController extends EventEmitter {
     const brand = (String(params.brand || this.options.brand || 'fabric').trim() || 'fabric').slice(0, 32)
     this.options = { host, port, username, version, brand }
 
+    // Si un relais est configuré (MC_RELAY_URL), on passe par un pont local :
+    // le handshake garde le vrai nom d'hôte via fakeHost.
+    let connectHost = host
+    let connectPort = port
+    let viaTunnel = false
+    try {
+      const localPort = await ensureBridge(host, port)
+      if (localPort) {
+        connectHost = '127.0.0.1'
+        connectPort = localPort
+        viaTunnel = true
+      }
+    } catch (err) {
+      this.pushLog('error', `Tunnel indisponible : ${err.message}`)
+    }
+
     let bot
     try {
       bot = mineflayer.createBot({
-        host,
-        port,
+        host: connectHost,
+        port: connectPort,
+        fakeHost: viaTunnel ? host : undefined,
         username,
         auth: 'offline', // <- mode crack : pas de session Mojang
         version: version || false, // false = détection auto via ping
@@ -195,11 +236,16 @@ class BotController extends EventEmitter {
       return
     }
 
+    // Les anti-bots (Sonar…) attendent la marque du client dès la phase de
+    // configuration (paquet custom_payload minecraft:brand). mineflayer ne
+    // l'envoie qu'une fois en jeu : trop tard, le serveur a déjà expulsé.
+    sendConfigurationBrand(bot, brand)
+
     this.bot = bot
     this.emit('status', 'connecting')
     this.pushLog(
       'info',
-      `Connexion à ${host}:${port} · pseudo « ${username} » · crack (offline)${version ? ` · MC ${version}` : ' · version auto'} · marque « ${brand} »`
+      `Connexion à ${host}:${port}${viaTunnel ? ' via tunnel' : ''} · pseudo « ${username} » · crack (offline)${version ? ` · MC ${version}` : ' · version auto'} · marque « ${brand} »`
     )
     this.emit('state')
 

@@ -6,6 +6,7 @@ const express = require('express')
 const { WebSocketServer } = require('ws')
 const mc = require('minecraft-protocol')
 const { BotController } = require('./lib/bot')
+const { ensureBridge } = require('./lib/relay')
 
 // PORT pour un lancement local, SERVER_PORT pour les hébergeurs type Pterodactyl (KataBump).
 const PORT = Number(process.env.PORT) || Number(process.env.SERVER_PORT) || 3000
@@ -31,10 +32,20 @@ app.post('/api/ping', async (req, res) => {
   const host = String((req.body && req.body.host) || 'elysiasmp.com').trim()
   const port = Number(req.body && req.body.port) || 25565
   try {
+    // Même tunnel que le bot si le relais est configuré (egress 25565 filtré).
+    let pingHost = host
+    let pingPort = port
+    try {
+      const localPort = await ensureBridge(host, port)
+      if (localPort) {
+        pingHost = '127.0.0.1'
+        pingPort = localPort
+      }
+    } catch (_) {}
     const data = await new Promise((resolve, reject) => {
       let done = false
       try {
-        mc.ping({ host, port, closeTimeout: 9000 }, (err, result) => {
+        mc.ping({ host: pingHost, port: pingPort, fakeHost: pingHost === host ? undefined : host, closeTimeout: 9000 }, (err, result) => {
           if (done) return
           done = true
           if (err) reject(err)
