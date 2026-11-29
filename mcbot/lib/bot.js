@@ -9,6 +9,7 @@
 const { EventEmitter } = require('events')
 const mineflayer = require('mineflayer')
 const { ensureBridge } = require('./relay')
+const { attachSonar } = require('./sonar')
 
 /**
  * Envoie minecraft:brand juste après client_information, pendant la
@@ -241,6 +242,8 @@ class BotController extends EventEmitter {
     // l'envoie qu'une fois en jeu : trop tard, le serveur a déjà expulsé.
     sendConfigurationBrand(bot, brand)
 
+    attachSonar(bot._client, { onLog: (message) => this.pushLog('system', message) })
+
     this.bot = bot
     this.emit('status', 'connecting')
     this.pushLog(
@@ -328,6 +331,29 @@ class BotController extends EventEmitter {
       if (!alive()) return
       const text = textOf(reason).trim()
       this.pushLog('error', `Expulsé par le serveur : ${text || 'raison inconnue'}`)
+
+      // Sonar valide le client puis demande une reconnexion : la suivante est
+      // transférée directement au vrai serveur.
+      if (/réussi la vérification|reussi la verification|you (have )?passed/i.test(text)) {
+        this._sonarRetries = (this._sonarRetries || 0) + 1
+        if (this._sonarRetries <= 3) {
+          const options = { ...this.options }
+          // Sonar refuse une reconnexion trop rapide (« interdit d'entrer »).
+          this.pushLog('success', 'Vérification Sonar réussie — reconnexion dans 60 s…')
+          setTimeout(() => {
+            if (this.bot === null) this.connect(options)
+          }, 60000)
+        }
+      } else if (/interdit d.entrer|too fast|patienter/i.test(text)) {
+        this._sonarRetries = (this._sonarRetries || 0) + 1
+        if (this._sonarRetries <= 3) {
+          const options = { ...this.options }
+          this.pushLog('info', 'Serveur encore en cooldown — nouvelle tentative dans 90 s…')
+          setTimeout(() => {
+            if (this.bot === null) this.connect(options)
+          }, 90000)
+        }
+      }
     })
 
     bot.on('end', (reason) => {
