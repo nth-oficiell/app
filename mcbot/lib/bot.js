@@ -365,7 +365,9 @@ class BotController extends EventEmitter {
         // on retente. En local l'IP ne change pas : insister ne sert à rien (et
         // peut faire blacklister le pseudo), donc on s'arrête et on donne le
         // lien d'appel Jarvis.
-        const max = this._viaTunnel ? 12 : 3
+        // Sans pays ni lien d'appel, c'est le blocage « hébergeur/datacenter » :
+        // insister ne sert à rien, Jarvis ne laisse jamais passer une IP de datacenter.
+        const max = this._viaTunnel ? 12 : country === '?' ? 1 : 3
         this._ipRetries = (this._ipRetries || 0) + 1
         if (this._ipRetries <= max) {
           const options = { ...this.options }
@@ -375,10 +377,10 @@ class BotController extends EventEmitter {
           }, 4000)
         } else if (this._viaTunnel) {
           this.pushLog('error', 'Jarvis bloque toutes les IP du relais — lance le bot sans tunnel depuis une connexion résidentielle.')
-        } else if (appeal) {
-          this.pushLog('error', `Jarvis bloque ton IP (pays : ${country}). Fais l'appel ici : https://${appeal} — ou désactive ton VPN, puis reconnecte.`)
         } else {
-          this.pushLog('error', `Jarvis bloque ton IP (pays : ${country}). Désactive ton VPN puis reconnecte.`)
+          const who = country === '?' ? 'cette IP (hébergeur/datacenter)' : `ton IP (pays : ${country})`
+          const hint = appeal ? ` Fais l'appel : https://${appeal}, ou lance` : ' Lance'
+          this.pushLog('error', `Jarvis bloque ${who}.${hint} le bot depuis une connexion maison ou 4G (VPN coupé) : depuis un hébergeur, ça ne passera jamais.`)
         }
       } else if (/interdit d.entrer|too fast|patienter/i.test(text)) {
         this._sonarRetries = (this._sonarRetries || 0) + 1
