@@ -75,6 +75,42 @@ function installAuthWarningFilter() {
     originalWarn(...args)
   }
 }
+// Codes d'erreur Xbox Live (XErr) renvoyés par xsts.auth.xboxlive.com : sans
+// cette table, le panel affiche seulement « XErr: 2148916233 » et on ne sait
+// pas quoi corriger côté compte Microsoft.
+const XBOX_XERR_HINTS = {
+  2148916227: 'ce compte Xbox est banni (règles Xbox Live).',
+  2148916229: 'compte restreint : un adulte doit autoriser le multijoueur sur https://account.microsoft.com/family/.',
+  2148916233: 'ce compte Microsoft n’a pas encore de profil Xbox — crée-le sur https://signup.live.com, puis reconnecte.',
+  2148916234: 'les conditions d’utilisation Xbox n’ont pas été acceptées — connecte-toi une fois sur https://www.xbox.com.',
+  2148916235: 'Xbox Live n’est pas disponible dans le pays de ce compte.',
+  2148916236: 'Xbox demande une vérification d’âge — fais-la sur https://login.live.com.',
+  2148916237: 'ce compte Xbox a atteint sa limite de temps de jeu.',
+  2148916238: 'compte enfant (moins de 18 ans) : un adulte doit l’ajouter à une famille Xbox.',
+}
+
+/** Traduit une erreur d'authentification Microsoft en une phrase actionnable. */
+function explainPremiumError(err) {
+  const message = String((err && err.message) || err)
+  const code =
+    Number(err && err.errorCode) ||
+    Number((/XErr[: ]+(\d+)/i.exec(message) || [])[1]) ||
+    Number(/\b(21489\d{5})\b/.exec(message)?.[1]) ||
+    0
+  if (code && XBOX_XERR_HINTS[code]) return `${XBOX_XERR_HINTS[code]} (XErr ${code}).`
+  if (/^403\b/.test(message)) {
+    return 'Microsoft refuse ce Client ID (403). Garde 00000000441cc96b (Nintendo Switch) dans le champ Client ID et refais le code d’appareil.'
+  }
+  if (/invalid_grant|different client id/i.test(message)) {
+    return 'les jetons fournis ont été émis pour un autre Client ID et ne peuvent pas être rafraîchis ici — vide les deux champs de jetons et refais le code d’appareil.'
+  }
+  if (/ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ECONNRESET|fetch failed|network/i.test(message)) {
+    return 'impossible de joindre Microsoft — vérifie ta connexion internet (et coupe le VPN).'
+  }
+  if (/Cannot refresh without refresh token/i.test(message)) return 'les jetons enregistrés sont incomplets — refais le code d’appareil.'
+  return message
+}
+
 function onAuthWarning(fn) {
   installAuthWarningFilter()
   authWarningListeners.add(fn)
@@ -377,6 +413,14 @@ class BotController extends EventEmitter {
       this.pushLog('error', `Tunnel indisponible : ${err.message}`)
     }
 
+    // Code d'appareil : affiché dans le panel. Utilisé à la fois par la
+    // vérification ci-dessous et par la connexion mineflayer.
+    const onMsaCode = (data) => {
+      const code = (data && (data.userCode || data.code)) || ''
+      const uri = (data && (data.verificationUri || data.verification_uri)) || 'https://microsoft.com/link'
+      this.pushLog('info', `Microsoft : ouvre ${uri}${code ? ` et saisis le code ${code}` : ''} (valable ~15 min).`)
+    }
+
     if (account === 'premium' && (params.accessToken || params.refreshToken)) {
       try {
         const seeded = await seedPremiumTokens({
@@ -415,9 +459,17 @@ class BotController extends EventEmitter {
     }
 
     if (account === 'premium') {
-      // minecraft-protocol lit le cache (dossier + clé) et rafraîchit l'access
-      // token avec le refresh token. Si les jetons sont morts, il bascule sur
-      // le code d'appareil affiché dans le panel.
+      // On authentifie ici, étape par étape, avant de créer le bot : en cas
+      // d'échec on sait exactement quoi corriger (jetons, Xbox Live, profil
+      // Minecraft) au lieu d'un simple « erreur ». Les jetons obtenus sont
+      // ensuite relus dans le cache par mineflayer, qui n'a plus rien à faire.
+      const microsoftOk = await this._verifyMicrosoft({ authTitle, deviceType, onMsaCode })
+      if (!microsoftOk) {
+        this.pushLog('error', 'Connexion annulée : l’authentification Microsoft a échoué (détail ci-dessus).')
+        this.emit('status', 'offline')
+        this.emit('state')
+        return
+      }
       Object.assign(botOptions, {
         auth: 'microsoft',
         username: PREMIUM_CACHE_KEY,
@@ -425,11 +477,7 @@ class BotController extends EventEmitter {
         authTitle,
         deviceType,
         profilesFolder: AUTH_CACHE_DIR,
-        onMsaCode: (data) => {
-          const code = (data && (data.userCode || data.code)) || ''
-          const uri = (data && (data.verificationUri || data.verification_uri)) || 'https://microsoft.com/link'
-          this.pushLog('info', `Microsoft : ouvre ${uri}${code ? ` et saisis le code ${code}` : ''}`)
-        },
+        onMsaCode,
       })
     }
 
@@ -549,12 +597,8 @@ class BotController extends EventEmitter {
       this.pushLog('error', `Erreur : ${message}`)
       // 403 de Microsoft : le client ID envoyé n'a pas le droit de demander un
       // jeton Xbox (c'était le cas du client « launcher Java »).
-      if (account === 'premium' && /^403\b/.test(message)) {
-        this.pushLog(
-          'system',
-          'Microsoft a refusé ce client ID (403). Garde « 00000000441cc96b » (Nintendo Switch) dans le champ Client ID. ' +
-            'Un refresh token obtenu avec un autre client ID ne peut pas être réutilisé : vide les deux champs de jetons et reconnecte-toi une fois avec le code affiché dans ce panneau.'
-        )
+      if (account === 'premium' && /^403\b|XErr[: ]+\d+|invalid_grant/i.test(message)) {
+        this.pushLog('system', `Microsoft : ${explainPremiumError(err)}`)
       }
     })
 
@@ -622,6 +666,50 @@ class BotController extends EventEmitter {
       this.emit('status', 'offline')
       this.emit('state')
     })
+  }
+
+  /**
+   * Authentification Microsoft détaillée, avant la connexion au serveur.
+   * Étapes : jetons MSA (cache ou code d'appareil) → jeton Xbox Live (dont le
+   * title auth qui renvoyait 403 avec le client du launcher) → profil
+   * Minecraft Java. Chaque étape produit une ligne lisible dans le panel.
+   */
+  async _verifyMicrosoft({ authTitle, deviceType, onMsaCode }) {
+    let auth
+    try {
+      auth = new Authflow(
+        PREMIUM_CACHE_KEY,
+        AUTH_CACHE_DIR,
+        { flow: 'live', authTitle, deviceType },
+        onMsaCode
+      )
+    } catch (err) {
+      this.pushLog('error', `Microsoft : configuration invalide — ${explainPremiumError(err)}`)
+      return false
+    }
+
+    try {
+      this.pushLog('system', `Microsoft : vérification du compte (client ${authTitle})…`)
+      await auth.getXboxToken()
+      this.pushLog('success', 'Microsoft : jeton Xbox Live obtenu.')
+    } catch (err) {
+      this.pushLog('error', `Microsoft : Xbox Live — ${explainPremiumError(err)}`)
+      return false
+    }
+
+    try {
+      const mc = await auth.getMinecraftJavaToken({ fetchProfile: true })
+      const name = (mc && mc.profile && mc.profile.name) || ''
+      if (!name) {
+        this.pushLog('error', 'Microsoft : ce compte n’a pas de profil Minecraft Java (jeu non acheté sur ce compte, ou Xbox Live sans Minecraft).')
+        return false
+      }
+      this.pushLog('success', `Microsoft : compte Minecraft « ${name} » prêt.`)
+      return true
+    } catch (err) {
+      this.pushLog('error', `Microsoft : profil Minecraft — ${explainPremiumError(err)}`)
+      return false
+    }
   }
 
   /**
@@ -917,4 +1005,11 @@ class BotController extends EventEmitter {
   }
 }
 
-module.exports = { BotController, CONTROL_KEYS, installTickEndSync, seedPremiumTokens, onAuthWarning }
+module.exports = {
+  BotController,
+  CONTROL_KEYS,
+  installTickEndSync,
+  seedPremiumTokens,
+  onAuthWarning,
+  explainPremiumError,
+}
