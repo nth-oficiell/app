@@ -416,9 +416,16 @@ class BotController extends EventEmitter {
     // Code d'appareil : affiché dans le panel. Utilisé à la fois par la
     // vérification ci-dessous et par la connexion mineflayer.
     const onMsaCode = (data) => {
-      const code = (data && (data.userCode || data.code)) || ''
-      const uri = (data && (data.verificationUri || data.verification_uri)) || 'https://microsoft.com/link'
-      this.pushLog('info', `Microsoft : ouvre ${uri}${code ? ` et saisis le code ${code}` : ''} (valable ~15 min).`)
+      // prismarine-auth transmet la réponse brute de Microsoft : les champs
+      // sont en snake_case (user_code / verification_uri).
+      const code = (data && (data.user_code || data.userCode || data.code)) || ''
+      const uri = (data && (data.verification_uri || data.verificationUri)) || 'https://microsoft.com/link'
+      if (!code) {
+        this.pushLog('error', 'Microsoft : code d’appareil introuvable dans la réponse — relance la connexion.')
+        return
+      }
+      this.pushLog('info', `Microsoft : ouvre ${uri} et saisis le code ${code} (valable ~15 min).`)
+      this.pushLog('system', `Lien direct (code pré-rempli) : ${uri}?otc=${code}`)
     }
 
     if (account === 'premium' && (params.accessToken || params.refreshToken)) {
