@@ -49,10 +49,50 @@ const PREMIUM_CACHE_KEY = 'premium'
 const DEFAULT_AUTH_TITLE = Titles.MinecraftNintendoSwitch
 const DEFAULT_DEVICE_TYPE = 'Nintendo'
 
+/*
+ * prismarine-auth loggue une pile d'appels complète (`console.warn('Error
+ * refreshing token', e)`) dès qu'un refresh token est refusé : illisible dans
+ * le panel. On intercepte uniquement ces messages pour les résumer en une
+ * ligne, et on laisse passer tout le reste.
+ */
+const authWarningListeners = new Set()
+let authWarningFilterInstalled = false
+function installAuthWarningFilter() {
+  if (authWarningFilterInstalled) return
+  authWarningFilterInstalled = true
+  const originalWarn = console.warn.bind(console)
+  console.warn = (...args) => {
+    const text = args.map((a) => (a && a.stack ? a.stack : String(a))).join(' ')
+    if (/Error refreshing token|invalid_grant/i.test(text)) {
+      const reason = (args.find((a) => a && a.message) || {}).message || text.split('\n')[0]
+      for (const fn of authWarningListeners) {
+        try {
+          fn(String(reason).split('\n')[0])
+        } catch (_) {}
+      }
+      return
+    }
+    originalWarn(...args)
+  }
+}
+function onAuthWarning(fn) {
+  installAuthWarningFilter()
+  authWarningListeners.add(fn)
+  return () => authWarningListeners.delete(fn)
+}
+
 /**
  * Écrit les jetons fournis dans le cache prismarine-auth, à l'endroit exact où
- * mineflayer ira les lire (même clé de cache, même dossier). Le refresh token
- * est ensuite utilisé pour renouveler l'access token expiré.
+ * mineflayer ira les lire (même clé de cache, même dossier), puis vérifie
+ * qu'ils sont utilisables avec le client ID courant.
+ *
+ * Un refresh token n'est valable que pour le client ID qui l'a émis : celui du
+ * launcher Java (00000000402b5328) ne peut pas être rafraîchi avec le client
+ * Nintendo Switch (Microsoft répond 400 « token was issued for a different
+ * client id »). Dans ce cas on vide le cache pour repartir proprement sur le
+ * code d'appareil, au lieu de laisser prismarine-auth boucler sur un jeton mort.
+ *
+ * Retourne { ok, checked, rejected, message }.
  */
 async function seedPremiumTokens({ authTitle, deviceType, accessToken, refreshToken }) {
   const auth = new Authflow(PREMIUM_CACHE_KEY, AUTH_CACHE_DIR, {
@@ -73,6 +113,31 @@ async function seedPremiumTokens({ authTitle, deviceType, accessToken, refreshTo
       ...(refreshToken ? { refresh_token: refreshToken } : {}),
     },
   })
+
+  if (!refreshToken) return { ok: true, checked: false, rejected: false }
+
+  // Test immédiat du refresh token : sans lui, l'erreur ne sortirait qu'au
+  // milieu de la connexion, avec une pile d'appels et un second code d'appareil.
+  let failure = null
+  const silentWarn = console.warn
+  console.warn = () => {}
+  try {
+    await auth.msa.refreshTokens()
+  } catch (err) {
+    failure = err
+  } finally {
+    console.warn = silentWarn
+  }
+  if (!failure) return { ok: true, checked: true, rejected: false }
+
+  const message = String((failure && failure.message) || failure)
+  if (/invalid_grant|different client id/i.test(message)) {
+    await auth.msa.cache.reset()
+    return { ok: true, checked: true, rejected: true, message }
+  }
+  // Panne réseau ou Microsoft en vrac : on garde les jetons, la connexion
+  // tentera le refresh elle-même.
+  return { ok: true, checked: false, rejected: false, message }
 }
 
 /**
@@ -236,6 +301,11 @@ class BotController extends EventEmitter {
     this.entryId = 0
     this._tickTimer = null
     this.options = { host: 'elysiasmp.com', port: 25565, username: 'NTH_OFF2', version: '1.21.11', brand: 'fabric', auth: 'crack' }
+    // Les erreurs de refresh de prismarine-auth arrivent en pile d'appels :
+    // on les résume en une ligne lisible dans le panel.
+    this._offAuthWarning = onAuthWarning((reason) => {
+      this.pushLog('system', `Microsoft : jeton refusé (${reason}) — nouveau code d’appareil nécessaire.`)
+    })
   }
 
   get status() {
@@ -309,13 +379,23 @@ class BotController extends EventEmitter {
 
     if (account === 'premium' && (params.accessToken || params.refreshToken)) {
       try {
-        await seedPremiumTokens({
+        const seeded = await seedPremiumTokens({
           authTitle,
           deviceType,
           accessToken: String(params.accessToken || '').trim(),
           refreshToken: String(params.refreshToken || '').trim(),
         })
-        this.pushLog('info', 'Jetons Microsoft enregistrés (cache local).')
+        if (seeded.rejected) {
+          this.pushLog(
+            'error',
+            'Microsoft a refusé les jetons fournis : ce refresh token a été émis pour un autre Client ID (souvent celui du launcher Java) et ne peut pas être réutilisé ici. ' +
+              'Le cache est vidé, le bot passe au code d’appareil : ouvre le lien affiché ci-dessous et saisis le code UNE seule fois — ensuite les jetons sont mémorisés et rafraîchis automatiquement.'
+          )
+        } else if (seeded.checked) {
+          this.pushLog('info', 'Jetons Microsoft enregistrés (cache local) et vérifiés auprès de Microsoft.')
+        } else {
+          this.pushLog('info', 'Jetons Microsoft enregistrés (cache local).')
+        }
       } catch (err) {
         this.pushLog('error', `Jetons Microsoft illisibles : ${err.message}`)
       }
@@ -837,4 +917,4 @@ class BotController extends EventEmitter {
   }
 }
 
-module.exports = { BotController, CONTROL_KEYS, installTickEndSync, seedPremiumTokens }
+module.exports = { BotController, CONTROL_KEYS, installTickEndSync, seedPremiumTokens, onAuthWarning }
