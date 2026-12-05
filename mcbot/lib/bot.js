@@ -8,6 +8,8 @@
 
 const { EventEmitter } = require('events')
 const path = require('path')
+const fs = require('fs')
+const crypto = require('crypto')
 const mineflayer = require('mineflayer')
 const { Authflow, Titles } = require('prismarine-auth')
 const { ensureBridge } = require('./relay')
@@ -48,6 +50,101 @@ const PREMIUM_CACHE_KEY = 'premium'
 // Nintendo Switch », qui est aussi celui par défaut de minecraft-protocol.
 const DEFAULT_AUTH_TITLE = Titles.MinecraftNintendoSwitch
 const DEFAULT_DEVICE_TYPE = 'Nintendo'
+
+/*
+ * Diagnostic des 403 Xbox Live.
+ * prismarine-auth n'expose ni l'URL ni le corps de la réponse refusée : on
+ * enveloppe fetch() le temps de l'authentification pour retenir le dernier
+ * appel en erreur (endpoint, statut, corps). Sans ça, « 403 Forbidden {} » ne
+ * dit pas si c'est login.live.com, user.auth, title.auth ou xsts.
+ */
+let fetchProbe = null
+function installFetchProbe() {
+  if (fetchProbe || typeof globalThis.fetch !== 'function') return
+  const original = globalThis.fetch
+  fetchProbe = { failures: [] }
+  globalThis.fetch = async (input, init) => {
+    const res = await original(input, init)
+    try {
+      if (res && res.status >= 400) {
+        const url = typeof input === 'string' ? input : (input && input.url) || String(input)
+        let body = ''
+        try {
+          body = (await res.clone().text()).slice(0, 300)
+        } catch (_) {}
+        fetchProbe.failures.push({ url, status: res.status, body })
+        if (fetchProbe.failures.length > 20) fetchProbe.failures.shift()
+      }
+    } catch (_) {}
+    return res
+  }
+}
+function lastAuthFailure() {
+  return fetchProbe && fetchProbe.failures.length ? fetchProbe.failures[fetchProbe.failures.length - 1] : null
+}
+
+/** Message d'erreur enrichi de l'appel Xbox Live réellement refusé. */
+function authFailureDetail(err) {
+  const base = explainPremiumError(err)
+  const failure = lastAuthFailure()
+  if (!failure) return base
+  let host = ''
+  try {
+    host = new URL(failure.url).host
+  } catch (_) {
+    host = String(failure.url)
+  }
+  const body = String(failure.body || '').replace(/\s+/g, ' ').slice(0, 200)
+  const detail = body && body !== '{}' ? ` · ${body}` : ''
+  return `${base} [${failure.status} sur ${host}${detail}]`
+}
+
+/**
+ * Un décalage d'horloge invalide la signature des requêtes Xbox Live (elle
+ * embarque un timestamp Windows) et Microsoft répond « 403 » avec un corps
+ * vide. On compare l'heure du PC à celle de login.live.com avant d'accuser le
+ * compte ou le client ID.
+ */
+async function measureClockSkewMs() {
+  try {
+    const res = await fetch('https://login.live.com/', { method: 'HEAD' })
+    const date = res.headers.get('date')
+    const server = date ? Date.parse(date) : NaN
+    if (!Number.isFinite(server)) return null
+    return server - Date.now()
+  } catch (_) {
+    return null
+  }
+}
+
+/** Chemin du fichier de cache prismarine-auth (`<sha1[0..6]>_<flux>-cache.json`). */
+function authCacheFile(cacheName, username = PREMIUM_CACHE_KEY) {
+  const hash = crypto.createHash('sha1').update(username, 'binary').digest('hex').slice(0, 6)
+  return path.join(AUTH_CACHE_DIR, `${hash}_${cacheName}-cache.json`)
+}
+
+/**
+ * Le jeton login.live.com (code d'appareil) ne dépend pas du flux : « live » et
+ * « sisu » utilisent le même client et le même scope. On le recopie pour tenter
+ * le flux de secours sans redemander un code à l'utilisateur.
+ */
+function shareLiveTokenToSisu(username = PREMIUM_CACHE_KEY) {
+  try {
+    const source = authCacheFile('live', username)
+    if (!fs.existsSync(source)) return false
+    fs.copyFileSync(source, authCacheFile('sisu', username))
+    return true
+  } catch (_) {
+    return false
+  }
+}
+
+/** Vide les jetons Xbox Live en cache (pas le jeton Microsoft) avant un essai. */
+function resetXblCache(username = PREMIUM_CACHE_KEY) {
+  try {
+    fs.rmSync(authCacheFile('xbl', username), { force: true })
+  } catch (_) {}
+}
 
 /*
  * prismarine-auth loggue une pile d'appels complète (`console.warn('Error
@@ -99,7 +196,7 @@ function explainPremiumError(err) {
     0
   if (code && XBOX_XERR_HINTS[code]) return `${XBOX_XERR_HINTS[code]} (XErr ${code}).`
   if (/^403\b/.test(message)) {
-    return 'Microsoft refuse ce Client ID (403). Garde 00000000441cc96b (Nintendo Switch) dans le champ Client ID et refais le code d’appareil.'
+    return 'Xbox Live a refusé la requête (403). Vérifie d’abord que l’heure de Windows est automatique (Paramètres › Heure et langue › Synchroniser maintenant), puis réessaie — sans horloge juste, la signature des requêtes est rejetée.'
   }
   if (/invalid_grant|different client id/i.test(message)) {
     return 'les jetons fournis ont été émis pour un autre Client ID et ne peuvent pas être rafraîchis ici — vide les deux champs de jetons et refais le code d’appareil.'
@@ -471,7 +568,7 @@ class BotController extends EventEmitter {
       // Minecraft) au lieu d'un simple « erreur ». Les jetons obtenus sont
       // ensuite relus dans le cache par mineflayer, qui n'a plus rien à faire.
       const microsoftOk = await this._verifyMicrosoft({ authTitle, deviceType, onMsaCode })
-      if (!microsoftOk) {
+      if (!microsoftOk.ok) {
         this.pushLog('error', 'Connexion annulée : l’authentification Microsoft a échoué (détail ci-dessus).')
         this.emit('status', 'offline')
         this.emit('state')
@@ -480,7 +577,7 @@ class BotController extends EventEmitter {
       Object.assign(botOptions, {
         auth: 'microsoft',
         username: PREMIUM_CACHE_KEY,
-        flow: 'live',
+        flow: microsoftOk.flow || 'live',
         authTitle,
         deviceType,
         profilesFolder: AUTH_CACHE_DIR,
@@ -677,31 +774,61 @@ class BotController extends EventEmitter {
 
   /**
    * Authentification Microsoft détaillée, avant la connexion au serveur.
-   * Étapes : jetons MSA (cache ou code d'appareil) → jeton Xbox Live (dont le
-   * title auth qui renvoyait 403 avec le client du launcher) → profil
+   * Étapes : jetons MSA (cache ou code d'appareil) → jetons Xbox Live → profil
    * Minecraft Java. Chaque étape produit une ligne lisible dans le panel.
+   *
+   * Si Xbox Live refuse (403), on retente une fois avec le flux « sisu », qui
+   * obtient ses jetons autrement (sisu.xboxlive.com au lieu de
+   * title.auth.xboxlive.com) sans redemander de code d'appareil.
    */
-  async _verifyMicrosoft({ authTitle, deviceType, onMsaCode }) {
-    let auth
-    try {
-      auth = new Authflow(
-        PREMIUM_CACHE_KEY,
-        AUTH_CACHE_DIR,
-        { flow: 'live', authTitle, deviceType },
-        onMsaCode
-      )
-    } catch (err) {
-      this.pushLog('error', `Microsoft : configuration invalide — ${explainPremiumError(err)}`)
-      return false
+  async _verifyMicrosoft({ authTitle, deviceType, onMsaCode, flow = 'live' }) {
+    installFetchProbe()
+    await this._checkClock()
+
+    const attempts = [{ flow, authTitle, deviceType }]
+    if (flow === 'live') attempts.push({ flow: 'sisu', authTitle, deviceType })
+
+    let last = null
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt = attempts[i]
+      if (i > 0) {
+        // Second essai : on réutilise le jeton Microsoft déjà obtenu et on
+        // repart de jetons Xbox Live neufs.
+        shareLiveTokenToSisu(PREMIUM_CACHE_KEY)
+        resetXblCache(PREMIUM_CACHE_KEY)
+        this.pushLog('system', `Microsoft : nouvel essai avec le flux « ${attempt.flow} »…`)
+      }
+      last = await this._tryMicrosoftFlow(attempt, onMsaCode)
+      if (last.ok) return last
+      if (last.step === 'configuration') break
     }
 
+    this.pushLog(
+      'error',
+      'Connexion annulée : Xbox Live refuse toujours les jetons. ' +
+        'Vérifie l’heure de Windows (synchronisation automatique) et que le compte a bien un profil Xbox sur https://www.xbox.com — ' +
+        'sinon envoie-moi la ligne « Xbox Live — … » ci-dessus, elle nomme l’appel refusé.'
+    )
+    return { ok: false }
+  }
+
+  /** Un essai d'authentification complet avec un flux donné. */
+  async _tryMicrosoftFlow({ flow, authTitle, deviceType }, onMsaCode) {
+    let auth
     try {
-      this.pushLog('system', `Microsoft : vérification du compte (client ${authTitle})…`)
+      auth = new Authflow(PREMIUM_CACHE_KEY, AUTH_CACHE_DIR, { flow, authTitle, deviceType }, onMsaCode)
+    } catch (err) {
+      this.pushLog('error', `Microsoft : configuration invalide — ${explainPremiumError(err)}`)
+      return { ok: false, step: 'configuration' }
+    }
+
+    this.pushLog('system', `Microsoft : vérification du compte (flux « ${flow} », client ${authTitle})…`)
+    try {
       await auth.getXboxToken()
       this.pushLog('success', 'Microsoft : jeton Xbox Live obtenu.')
     } catch (err) {
-      this.pushLog('error', `Microsoft : Xbox Live — ${explainPremiumError(err)}`)
-      return false
+      this.pushLog('error', `Microsoft : Xbox Live — ${authFailureDetail(err)}`)
+      return { ok: false, step: 'xbox', flow }
     }
 
     try {
@@ -709,14 +836,27 @@ class BotController extends EventEmitter {
       const name = (mc && mc.profile && mc.profile.name) || ''
       if (!name) {
         this.pushLog('error', 'Microsoft : ce compte n’a pas de profil Minecraft Java (jeu non acheté sur ce compte, ou Xbox Live sans Minecraft).')
-        return false
+        return { ok: false, step: 'profil', flow }
       }
       this.pushLog('success', `Microsoft : compte Minecraft « ${name} » prêt.`)
-      return true
+      return { ok: true, flow }
     } catch (err) {
-      this.pushLog('error', `Microsoft : profil Minecraft — ${explainPremiumError(err)}`)
-      return false
+      this.pushLog('error', `Microsoft : profil Minecraft — ${authFailureDetail(err)}`)
+      return { ok: false, step: 'minecraft', flow }
     }
+  }
+
+  /** Signale un décalage d'horloge : il invalide la signature des appels XBL. */
+  async _checkClock() {
+    const skew = await measureClockSkewMs()
+    if (skew == null) return
+    const seconds = Math.round(skew / 1000)
+    if (Math.abs(seconds) < 120) return
+    this.pushLog(
+      'error',
+      `Horloge du PC décalée de ${seconds} s par rapport à Microsoft : les requêtes Xbox Live signées seront refusées (403). ` +
+        'Active « Heure et langue › Définir l’heure automatiquement » (ou `w32tm /resync`), puis relance.'
+    )
   }
 
   /**
@@ -1019,4 +1159,11 @@ module.exports = {
   seedPremiumTokens,
   onAuthWarning,
   explainPremiumError,
+  authFailureDetail,
+  installFetchProbe,
+  lastAuthFailure,
+  measureClockSkewMs,
+  authCacheFile,
+  shareLiveTokenToSisu,
+  resetXblCache,
 }
