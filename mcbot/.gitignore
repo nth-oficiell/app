@@ -7,3 +7,6 @@ mcbot-katabump.zip
 .pack/
 .relay-token
 .relay-url
+
+# Jetons Microsoft (access + refresh tokens)
+.auth-cache/

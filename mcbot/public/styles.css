@@ -243,7 +243,8 @@ body {
 }
 
 input,
-select {
+select,
+textarea {
   width: 100%;
   padding: 9px 11px;
   font-size: 13px;
@@ -256,8 +257,35 @@ select {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
+textarea {
+  resize: vertical;
+  min-height: 42px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+.hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.hint code {
+  color: var(--text);
+  background: var(--bg-2);
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+}
+
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   border-color: rgba(74, 222, 128, 0.6);
   box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.12);
 }

@@ -7,7 +7,9 @@
  */
 
 const { EventEmitter } = require('events')
+const path = require('path')
 const mineflayer = require('mineflayer')
+const { Authflow, Titles } = require('prismarine-auth')
 const { ensureBridge } = require('./relay')
 const { attachSonar } = require('./sonar')
 
@@ -36,6 +38,71 @@ function sendConfigurationBrand(bot, brand) {
 
 const MAX_ENTRIES = 400
 const CONTROL_KEYS = ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint']
+
+// Cache des jetons Microsoft (access + refresh) : jamais commité, jamais renvoyé
+// au panel. Le refresh token y est réutilisé et renouvelé automatiquement.
+const AUTH_CACHE_DIR = path.join(__dirname, '..', '.auth-cache')
+const PREMIUM_CACHE_KEY = 'premium'
+const DEFAULT_AUTH_TITLE = Titles.MinecraftJava // client « Minecraft launcher »
+
+/**
+ * Écrit les jetons fournis dans le cache prismarine-auth, à l'endroit exact où
+ * mineflayer ira les lire (même clé de cache, même dossier). Le refresh token
+ * est ensuite utilisé pour renouveler l'access token expiré.
+ */
+async function seedPremiumTokens({ authTitle, accessToken, refreshToken }) {
+  const auth = new Authflow(PREMIUM_CACHE_KEY, AUTH_CACHE_DIR, {
+    flow: 'live',
+    authTitle,
+    deviceType: 'Nintendo',
+  })
+  const cached = await auth.msa.cache.getCached()
+  const previous = cached.token || {}
+  await auth.msa.cache.setCachedPartial({
+    token: {
+      ...previous,
+      // expires_in = 0 : le jeton est considéré expiré, donc le refresh token
+      // est utilisé immédiatement pour en obtenir un valide.
+      expires_in: 0,
+      obtainedOn: Date.now(),
+      ...(accessToken ? { access_token: accessToken } : {}),
+      ...(refreshToken ? { refresh_token: refreshToken } : {}),
+    },
+  })
+}
+
+/**
+ * Synchronise `tick_end` avec les paquets de position.
+ *
+ * Les serveurs 26.3+ n'acceptent qu'UN seul paquet de position par tick client ;
+ * le compteur n'est remis à zéro qu'à la réception de `tick_end`. L'ancien
+ * minuteur (50 ms) n'était pas calé sur la boucle de physique de mineflayer :
+ * deux paquets pouvaient partir dans le même tick et le serveur expulsait avec
+ * « Invalid move player packet received ». On garantit donc qu'un `tick_end`
+ * précède toujours un paquet de position.
+ */
+function installTickEndSync(client, isVerifying = () => false) {
+  const original = client.write.bind(client)
+  let tickEndSinceMove = true
+  let broken = false
+  client.write = (name, params) => {
+    if (name === 'tick_end') {
+      tickEndSinceMove = true
+      return original(name, params)
+    }
+    if ((name === 'position' || name === 'position_look') && !broken && !isVerifying()) {
+      if (!tickEndSinceMove) {
+        try {
+          original('tick_end', {})
+        } catch (_) {
+          broken = true
+        }
+      }
+      tickEndSinceMove = false
+    }
+    return original(name, params)
+  }
+}
 
 function stripColors(text) {
   return String(text).replace(/\u00a7./g, '')
@@ -164,7 +231,7 @@ class BotController extends EventEmitter {
     this.entries = []
     this.entryId = 0
     this._tickTimer = null
-    this.options = { host: 'elysiasmp.com', port: 25565, username: 'NTH_OFF2', version: '1.21.11', brand: 'fabric' }
+    this.options = { host: 'elysiasmp.com', port: 25565, username: 'NTH_OFF2', version: '1.21.11', brand: 'fabric', auth: 'crack' }
   }
 
   get status() {
@@ -198,7 +265,11 @@ class BotController extends EventEmitter {
     const version = params.version ? String(params.version) : ''
     // Marque envoyée au serveur dans minecraft:brand. Les clients Fabric annoncent « fabric ».
     const brand = (String(params.brand || this.options.brand || 'fabric').trim() || 'fabric').slice(0, 32)
-    this.options = { host, port, username, version, brand }
+    // « crack » = auth offline, « premium » = compte Microsoft (jetons).
+    const account = params.auth === 'premium' ? 'premium' : 'crack'
+    const authTitle = String(params.authTitle || DEFAULT_AUTH_TITLE).trim() || DEFAULT_AUTH_TITLE
+    // Les jetons ne sont jamais stockés dans this.options (qui part au panel).
+    this.options = { host, port, username, version, brand, auth: account }
     this._viaTunnel = false
 
     // Si un relais est configuré (MC_RELAY_URL), on passe par un pont local :
@@ -218,20 +289,54 @@ class BotController extends EventEmitter {
       this.pushLog('error', `Tunnel indisponible : ${err.message}`)
     }
 
+    if (account === 'premium' && (params.accessToken || params.refreshToken)) {
+      try {
+        await seedPremiumTokens({
+          authTitle,
+          accessToken: String(params.accessToken || '').trim(),
+          refreshToken: String(params.refreshToken || '').trim(),
+        })
+        this.pushLog('info', 'Jetons Microsoft enregistrés (cache local).')
+      } catch (err) {
+        this.pushLog('error', `Jetons Microsoft illisibles : ${err.message}`)
+      }
+    }
+
+    const botOptions = {
+      host: connectHost,
+      port: connectPort,
+      fakeHost: viaTunnel ? host : undefined,
+      username,
+      auth: 'offline', // <- mode crack : pas de session Mojang
+      version: version || false, // false = détection auto via ping
+      brand, // imite un client Fabric plutôt que la marque par défaut « vanilla »
+      hideErrors: true,
+      checkTimeoutInterval: 90000,
+      viewDistance: 'normal',
+    }
+
+    if (account === 'premium') {
+      // minecraft-protocol lit le cache (dossier + clé) et rafraîchit l'access
+      // token avec le refresh token. Si les jetons sont morts, il bascule sur
+      // le code d'appareil affiché dans le panel.
+      Object.assign(botOptions, {
+        auth: 'microsoft',
+        username: PREMIUM_CACHE_KEY,
+        flow: 'live',
+        authTitle,
+        deviceType: 'Nintendo',
+        profilesFolder: AUTH_CACHE_DIR,
+        onMsaCode: (data) => {
+          const code = (data && (data.userCode || data.code)) || ''
+          const uri = (data && (data.verificationUri || data.verification_uri)) || 'https://microsoft.com/link'
+          this.pushLog('info', `Microsoft : ouvre ${uri}${code ? ` et saisis le code ${code}` : ''}`)
+        },
+      })
+    }
+
     let bot
     try {
-      bot = mineflayer.createBot({
-        host: connectHost,
-        port: connectPort,
-        fakeHost: viaTunnel ? host : undefined,
-        username,
-        auth: 'offline', // <- mode crack : pas de session Mojang
-        version: version || false, // false = détection auto via ping
-        brand, // imite un client Fabric plutôt que la marque par défaut « vanilla »
-        hideErrors: true,
-        checkTimeoutInterval: 90000,
-        viewDistance: 'normal',
-      })
+      bot = mineflayer.createBot(botOptions)
     } catch (err) {
       this.pushLog('error', `Connexion impossible : ${err.message}`)
       this.emit('status', 'offline')
@@ -244,18 +349,24 @@ class BotController extends EventEmitter {
     // l'envoie qu'une fois en jeu : trop tard, le serveur a déjà expulsé.
     sendConfigurationBrand(bot, brand)
 
-    attachSonar(bot._client, {
+    const sonar = attachSonar(bot._client, {
       onLog: (message) => this.pushLog('system', message),
       // La version n'est connue qu'après la détection / le login : on la lit à
       // la demande pour que la table de blocs de Sonar suive le protocole réel.
       protocol: () => bot.protocolVersion,
     })
 
+    // Un `tick_end` avant chaque paquet de position (règle 26.3+), sauf pendant
+    // la vérification Sonar où l'ordre des paquets est imposé par le module.
+    installTickEndSync(bot._client, () => sonar.state.active)
+
     this.bot = bot
     this.emit('status', 'connecting')
     this.pushLog(
       'info',
-      `Connexion à ${host}:${port}${viaTunnel ? ' via tunnel' : ''} · pseudo « ${username} » · crack (offline)${version ? ` · MC ${version}` : ' · version auto'} · marque « ${brand} »`
+      `Connexion à ${host}:${port}${viaTunnel ? ' via tunnel' : ''} · ${
+        account === 'premium' ? 'compte premium (Microsoft)' : `pseudo « ${username} » · crack (offline)`
+      }${version ? ` · MC ${version}` : ' · version auto'} · marque « ${brand} »`
     )
     this.emit('state')
 
@@ -697,4 +808,4 @@ class BotController extends EventEmitter {
   }
 }
 
-module.exports = { BotController, CONTROL_KEYS }
+module.exports = { BotController, CONTROL_KEYS, installTickEndSync, seedPremiumTokens }

@@ -139,26 +139,46 @@ function handleMessage(msg) {
 /* Formulaire de connexion                                             */
 /* ------------------------------------------------------------------ */
 
+function syncAuthFields() {
+  const premium = $('input-auth').value === 'premium'
+  $('premium-fields').hidden = !premium
+  $('input-username').disabled = premium
+}
+
 function fillForm() {
   $('input-host').value = options.host || 'elysiasmp.com'
   $('input-port').value = options.port || 25565
   $('input-username').value = options.username || 'NTH_OFF2'
   $('input-version').value = options.version || ''
   $('input-brand').value = options.brand || 'fabric'
+  $('input-auth').value = options.auth === 'premium' ? 'premium' : 'crack'
+  syncAuthFields()
 }
+
+$('input-auth').addEventListener('change', syncAuthFields)
 
 $('connect-form').addEventListener('submit', (event) => {
   event.preventDefault()
-  send({
-    type: 'connect',
-    payload: {
-      host: $('input-host').value.trim(),
-      port: Number($('input-port').value) || 25565,
-      username: $('input-username').value.trim(),
-      version: $('input-version').value,
-      brand: $('input-brand').value,
-    },
-  })
+  const auth = $('input-auth').value === 'premium' ? 'premium' : 'crack'
+  const payload = {
+    host: $('input-host').value.trim(),
+    port: Number($('input-port').value) || 25565,
+    username: $('input-username').value.trim(),
+    version: $('input-version').value,
+    brand: $('input-brand').value,
+    auth,
+  }
+  if (auth === 'premium') {
+    payload.accessToken = $('input-access-token').value.trim()
+    payload.refreshToken = $('input-refresh-token').value.trim()
+    payload.authTitle = $('input-auth-title').value.trim()
+  }
+  send({ type: 'connect', payload })
+  // Les jetons partent une seule fois au serveur : on ne les garde pas dans la page.
+  if (auth === 'premium') {
+    $('input-access-token').value = ''
+    $('input-refresh-token').value = ''
+  }
 })
 
 $('btn-disconnect').addEventListener('click', () => send({ type: 'disconnect' }))

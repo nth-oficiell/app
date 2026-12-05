@@ -55,9 +55,27 @@
             </select>
           </label>
         </div>
+        <label>Type de compte
+          <select id="input-auth">
+            <option value="crack" selected>Crack (offline)</option>
+            <option value="premium">Premium (Microsoft)</option>
+          </select>
+        </label>
         <label>Pseudo (crack)
           <input id="input-username" type="text" value="NTH_OFF2" maxlength="16" autocomplete="off" spellcheck="false" />
         </label>
+        <div id="premium-fields" hidden>
+          <label>Access token (optionnel)
+            <textarea id="input-access-token" rows="2" placeholder="access_token Microsoft" autocomplete="off" spellcheck="false"></textarea>
+          </label>
+          <label>Refresh token
+            <textarea id="input-refresh-token" rows="2" placeholder="refresh_token Microsoft" autocomplete="off" spellcheck="false"></textarea>
+          </label>
+          <label>Client ID (avancé)
+            <input id="input-auth-title" type="text" value="00000000402b5328" autocomplete="off" spellcheck="false" />
+          </label>
+          <p class="hint">Les jetons sont gardés dans <code>.auth-cache</code> et renouvelés automatiquement : après la première connexion, tu peux laisser les champs vides.</p>
+        </div>
         <label>Marque du client (brand)
           <select id="input-brand">
             <option value="fabric" selected>fabric (Fabric moddé)</option>
