@@ -43,18 +43,22 @@ const CONTROL_KEYS = ['forward', 'back', 'left', 'right', 'jump', 'sneak', 'spri
 // au panel. Le refresh token y est réutilisé et renouvelé automatiquement.
 const AUTH_CACHE_DIR = path.join(__dirname, '..', '.auth-cache')
 const PREMIUM_CACHE_KEY = 'premium'
-const DEFAULT_AUTH_TITLE = Titles.MinecraftJava // client « Minecraft launcher »
+// Microsoft refuse (403) le client ID du launcher Java (00000000402b5328) sur
+// title.auth.xboxlive.com depuis 2026 : on utilise le client « Minecraft
+// Nintendo Switch », qui est aussi celui par défaut de minecraft-protocol.
+const DEFAULT_AUTH_TITLE = Titles.MinecraftNintendoSwitch
+const DEFAULT_DEVICE_TYPE = 'Nintendo'
 
 /**
  * Écrit les jetons fournis dans le cache prismarine-auth, à l'endroit exact où
  * mineflayer ira les lire (même clé de cache, même dossier). Le refresh token
  * est ensuite utilisé pour renouveler l'access token expiré.
  */
-async function seedPremiumTokens({ authTitle, accessToken, refreshToken }) {
+async function seedPremiumTokens({ authTitle, deviceType, accessToken, refreshToken }) {
   const auth = new Authflow(PREMIUM_CACHE_KEY, AUTH_CACHE_DIR, {
     flow: 'live',
     authTitle,
-    deviceType: 'Nintendo',
+    deviceType: deviceType || DEFAULT_DEVICE_TYPE,
   })
   const cached = await auth.msa.cache.getCached()
   const previous = cached.token || {}
@@ -259,15 +263,29 @@ class BotController extends EventEmitter {
   async connect(params = {}) {
     this.disconnect()
 
-    const host = String(params.host || this.options.host || 'elysiasmp.com').trim() || 'elysiasmp.com'
-    const port = Number(params.port) || 25565
+    let host = String(params.host || this.options.host || 'elysiasmp.com').trim() || 'elysiasmp.com'
+    let port = Number(params.port) || 25565
+    // « 91.197.6.19:22279 » collé depuis la liste des serveurs : le port est
+    // dans le champ hôte et doit remplacer le port par défaut (25565).
+    const embeddedPort = /^([^\s:]+|\[[^\]]+\]):(\d{1,5})$/.exec(host)
+    if (embeddedPort) {
+      host = embeddedPort[1]
+      port = Number(embeddedPort[2])
+    }
     const username = (String(params.username || this.options.username || 'NTH_OFF2').trim() || 'NTH_OFF2').slice(0, 16)
     const version = params.version ? String(params.version) : ''
     // Marque envoyée au serveur dans minecraft:brand. Les clients Fabric annoncent « fabric ».
     const brand = (String(params.brand || this.options.brand || 'fabric').trim() || 'fabric').slice(0, 32)
     // « crack » = auth offline, « premium » = compte Microsoft (jetons).
     const account = params.auth === 'premium' ? 'premium' : 'crack'
-    const authTitle = String(params.authTitle || DEFAULT_AUTH_TITLE).trim() || DEFAULT_AUTH_TITLE
+    let authTitle = String(params.authTitle || DEFAULT_AUTH_TITLE).trim() || DEFAULT_AUTH_TITLE
+    // Ancien réglage du panel (ou valeur restée en mémoire) : ce client ID est
+    // refusé par Microsoft, on repasse sur Nintendo Switch automatiquement.
+    if (authTitle === Titles.MinecraftJava) {
+      authTitle = DEFAULT_AUTH_TITLE
+      this.pushLog('system', 'Client ID « Minecraft Java » refusé par Microsoft (403) → utilisation de « Nintendo Switch ».')
+    }
+    const deviceType = String(params.deviceType || DEFAULT_DEVICE_TYPE).trim() || DEFAULT_DEVICE_TYPE
     // Les jetons ne sont jamais stockés dans this.options (qui part au panel).
     this.options = { host, port, username, version, brand, auth: account }
     this._viaTunnel = false
@@ -293,6 +311,7 @@ class BotController extends EventEmitter {
       try {
         await seedPremiumTokens({
           authTitle,
+          deviceType,
           accessToken: String(params.accessToken || '').trim(),
           refreshToken: String(params.refreshToken || '').trim(),
         })
@@ -324,7 +343,7 @@ class BotController extends EventEmitter {
         username: PREMIUM_CACHE_KEY,
         flow: 'live',
         authTitle,
-        deviceType: 'Nintendo',
+        deviceType,
         profilesFolder: AUTH_CACHE_DIR,
         onMsaCode: (data) => {
           const code = (data && (data.userCode || data.code)) || ''
@@ -446,7 +465,17 @@ class BotController extends EventEmitter {
 
     bot.on('error', (err) => {
       if (!alive()) return
-      this.pushLog('error', `Erreur : ${err.message}`)
+      const message = String(err && err.message ? err.message : err)
+      this.pushLog('error', `Erreur : ${message}`)
+      // 403 de Microsoft : le client ID envoyé n'a pas le droit de demander un
+      // jeton Xbox (c'était le cas du client « launcher Java »).
+      if (account === 'premium' && /^403\b/.test(message)) {
+        this.pushLog(
+          'system',
+          'Microsoft a refusé ce client ID (403). Garde « 00000000441cc96b » (Nintendo Switch) dans le champ Client ID. ' +
+            'Un refresh token obtenu avec un autre client ID ne peut pas être réutilisé : vide les deux champs de jetons et reconnecte-toi une fois avec le code affiché dans ce panneau.'
+        )
+      }
     })
 
     bot.on('kicked', (reason) => {
